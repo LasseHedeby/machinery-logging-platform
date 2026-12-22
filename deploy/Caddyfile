@@ -1,0 +1,71 @@
+# MLP Caddyfile — single HTTPS entry point.
+# PoC default: internal CA certificate (browser warning expected).
+# Production: set CADDY_DOMAIN to a real DNS name and replace `tls internal`
+# with your certificate (see docs/deployment.md).
+#
+# NOTE (Caddy 2.11): forward_auth is a standalone directive (sibling of
+# reverse_proxy), not a reverse_proxy subdirective. `route` blocks are used
+# so the literal order applies: forward_auth runs first, then the proxy.
+# On 2xx from the console's /auth/verify, copy_headers injects X-MLP-User /
+# X-MLP-Role into the request that continues to the upstream.
+
+https://{$CADDY_DOMAIN:localhost} {
+	tls internal
+	encode zstd gzip
+
+	# Grafana dashboards — SSO via console session
+	route /grafana/* {
+		forward_auth console:8080 {
+			uri /auth/verify
+			header_up Cookie {http.request.header.Cookie}
+			header_up X-Original-URL {http.request.uri}
+			copy_headers X-MLP-User X-MLP-Role
+		}
+		reverse_proxy grafana:3000
+	}
+
+	# Audit-anchor API (compliance read-out) — auditor or admin role.
+	# Auth runs before the prefix strip so X-Original-URL keeps /api/audit/...
+	route /api/audit/* {
+		forward_auth console:8080 {
+			uri /auth/verify
+			header_up Cookie {http.request.header.Cookie}
+			header_up X-Original-URL {http.request.uri}
+			copy_headers X-MLP-User X-MLP-Role
+		}
+		uri strip_prefix /api/audit
+		reverse_proxy audit-anchor:8080
+	}
+
+	# Machine HTTPS push endpoint — machine token checked by event-router
+	# (no user session). POST https://<host>/api/push with X-Machine-Token.
+	route /api/push {
+		rewrite /events
+		reverse_proxy event-router:8091
+	}
+
+	# Everything else: the MLP Console itself
+	route {
+		reverse_proxy console:8080
+	}
+}
+
+# Portainer on a dedicated port (Portainer does not support subpaths).
+# Admin role required via forward_auth; Portainer keeps its own login (SSO roadmap).
+https://{$CADDY_DOMAIN:localhost}:9443 {
+	tls internal
+	route {
+		forward_auth console:8080 {
+			uri /auth/verify
+			header_up Cookie {http.request.header.Cookie}
+			header_up X-Original-URL {http.request.uri}
+			copy_headers X-MLP-User X-MLP-Role
+		}
+		reverse_proxy portainer:9000
+	}
+}
+
+# HTTP -> HTTPS redirect
+http://{$CADDY_DOMAIN:localhost} {
+	redir https://{host}{uri} permanent
+}

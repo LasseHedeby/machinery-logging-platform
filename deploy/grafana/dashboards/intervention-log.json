@@ -1,0 +1,89 @@
+{
+  "uid": "mlp-intervention-log",
+  "title": "MLP — Intervention Tracing Log (Annex III 1.2.1(f))",
+  "tags": ["mlp", "compliance"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-7d", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Audit chain valid",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 },
+      "targets": [ { "refId": "A", "expr": "audit_chain_valid", "instant": true, "range": false } ],
+      "options": { "reduceOptions": { "calcs": ["last"] }, "colorMode": "value" },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [ { "type": "value", "options": { "0": { "text": "INVALID", "color": "red" }, "1": { "text": "VALID", "color": "green" } } } ],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "green", "value": 1 } ] }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Chain records",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 0 },
+      "targets": [ { "refId": "A", "expr": "audit_records_total", "instant": true, "range": false } ],
+      "options": { "reduceOptions": { "calcs": ["last"] }, "colorMode": "none" }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Signed anchors",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 0 },
+      "targets": [ { "refId": "A", "expr": "audit_anchors_total", "instant": true, "range": false } ],
+      "options": { "reduceOptions": { "calcs": ["last"] }, "colorMode": "none" }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Seconds since last anchor",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 0 },
+      "targets": [ { "refId": "A", "expr": "time() - audit_last_anchor_timestamp_seconds", "instant": true, "range": false } ],
+      "options": { "reduceOptions": { "calcs": ["last"] }, "colorMode": "value" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] }
+    },
+    {
+      "id": 5,
+      "type": "logs",
+      "title": "Intervention tracing log (intervention.* events)",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 12, "w": 24, "x": 0, "y": 6 },
+      "targets": [
+        { "refId": "A", "expr": "{job=\"mlp/events\",category=\"intervention\"}", "queryType": "range" }
+      ],
+      "options": { "showTime": true, "showLabels": true, "wrapLogMessage": true, "prettifyLogMessage": true, "enableLogDetails": true }
+    },
+    {
+      "id": 6,
+      "type": "logs",
+      "title": "All safety-class events (chain store content)",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 18 },
+      "targets": [
+        { "refId": "A", "expr": "{job=\"mlp/events\",classification=\"safety\"}", "queryType": "range" }
+      ],
+      "options": { "showTime": true, "showLabels": true, "wrapLogMessage": true, "prettifyLogMessage": true, "enableLogDetails": true }
+    },
+    {
+      "id": 7,
+      "type": "logs",
+      "title": "Platform console actions (audited configuration changes)",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 28 },
+      "targets": [
+        { "refId": "A", "expr": "{job=\"mlp/events\",machine_id=\"platform-console\"}", "queryType": "range" }
+      ],
+      "options": { "showTime": true, "wrapLogMessage": true, "prettifyLogMessage": true, "enableLogDetails": true }
+    }
+  ]
+}

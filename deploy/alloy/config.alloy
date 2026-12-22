@@ -1,0 +1,78 @@
+// Grafana Alloy configuration — collects classified event files and
+// platform container logs, parses JSON, labels entries, writes to Loki.
+// Component syntax verified against the Alloy v1.23 reference:
+//   - loki.source.file  : targets = [ { __path__ = "...", <label> = "..." } ]
+//   - loki.source.docker: needs discovery.docker targets + labels argument
+//   - River object literals: commas between attributes, trailing comma when
+//     the closing brace is on its own line.
+
+loki.source.file "safety" {
+  targets = [
+    { __path__ = "/var/log/mlp/classified/safety.jsonl", job = "mlp/events", classification = "safety" },
+  ]
+  forward_to = [loki.process.events.receiver]
+}
+
+loki.source.file "operational" {
+  targets = [
+    { __path__ = "/var/log/mlp/classified/operational.jsonl", job = "mlp/events", classification = "operational" },
+  ]
+  forward_to = [loki.process.events.receiver]
+}
+
+loki.source.file "unclassified" {
+  targets = [
+    { __path__ = "/var/log/mlp/classified/unclassified.jsonl", job = "mlp/events", classification = "unclassified" },
+  ]
+  forward_to = [loki.process.events.receiver]
+}
+
+loki.source.file "invalid" {
+  targets = [
+    { __path__ = "/var/log/mlp/classified/invalid.jsonl", job = "mlp/events", classification = "invalid" },
+  ]
+  forward_to = [loki.process.events.receiver]
+}
+
+loki.process "events" {
+  forward_to = [loki.write.loki.receiver]
+
+  stage.json {
+    expressions = {
+      machine_id      = "machine_id",
+      event_type      = "event_type",
+      category        = "category",
+      severity        = "severity",
+      event_id        = "event_id",
+      matched_rule_id = "matched_rule_id",
+    }
+  }
+
+  stage.labels {
+    values = {
+      machine_id = "",
+      event_type = "",
+      category   = "",
+      severity   = "",
+    }
+  }
+}
+
+// Platform's own container logs (read-only docker socket; see security notes).
+// Per-container relabeling (container_name label) is a roadmap refinement.
+discovery.docker "platform" {
+  host = "unix:///var/run/docker.sock"
+}
+
+loki.source.docker "platform" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.docker.platform.targets
+  labels     = { job = "platform" }
+  forward_to = [loki.write.loki.receiver]
+}
+
+loki.write "loki" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

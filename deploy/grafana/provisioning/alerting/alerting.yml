@@ -1,0 +1,326 @@
+apiVersion: 1
+contactPoints:
+- orgId: 1
+  name: console-webhook
+  receivers:
+  - uid: console-webhook-uid
+    type: webhook
+    settings:
+      url: http://console:8080/api/alerts
+      httpMethod: POST
+    disableResolveMessage: false
+policies:
+- orgId: 1
+  receiver: console-webhook
+  group_by:
+  - grafana_folder
+  - alertname
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+groups:
+- orgId: 1
+  name: mlp-alerts
+  folder: MLP
+  interval: 1m
+  rules:
+  - uid: mlp-target-down
+    title: Platform scrape target down
+    condition: C
+    for: 5m
+    noDataState: NoData
+    execErrorState: Error
+    labels:
+      severity: critical
+    annotations:
+      summary: A Prometheus scrape target is down
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        datasource:
+          type: prometheus
+          uid: prometheus
+        expr: up == 0
+        instant: true
+        range: false
+        intervalMs: 15000
+        maxDataPoints: 43200
+    - refId: C
+      relativeTimeRange:
+        from: 0
+        to: 0
+      datasourceUid: __expr__
+      model:
+        refId: C
+        datasource:
+          type: __expr__
+          uid: __expr__
+        type: classic_conditions
+        expression: A
+        conditions:
+        - type: query
+          query:
+            params:
+            - A
+          reducer:
+            type: last
+            params: []
+          evaluator:
+            type: gt
+            params:
+            - 0
+  - uid: mlp-disk-high
+    title: Host disk usage above 85 percent
+    condition: C
+    for: 15m
+    noDataState: NoData
+    execErrorState: Error
+    labels:
+      severity: warning
+    annotations:
+      summary: Host disk usage above 85% - log retention at risk
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        datasource:
+          type: prometheus
+          uid: prometheus
+        expr: 100 * (1 - sum(node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs"}) / sum(node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"}))
+        instant: true
+        range: false
+        intervalMs: 15000
+        maxDataPoints: 43200
+    - refId: C
+      relativeTimeRange:
+        from: 0
+        to: 0
+      datasourceUid: __expr__
+      model:
+        refId: C
+        datasource:
+          type: __expr__
+          uid: __expr__
+        type: classic_conditions
+        expression: A
+        conditions:
+        - type: query
+          query:
+            params:
+            - A
+          reducer:
+            type: last
+            params: []
+          evaluator:
+            type: gt
+            params:
+            - 85
+  - uid: mlp-clock-offset
+    title: Clock offset above 1 second
+    condition: C
+    for: 5m
+    noDataState: NoData
+    execErrorState: Error
+    labels:
+      severity: warning
+    annotations:
+      summary: Host clock offset above 1s - timestamps unreliable (check chrony)
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        datasource:
+          type: prometheus
+          uid: prometheus
+        expr: abs(node_timex_offset_seconds) > 1
+        instant: true
+        range: false
+        intervalMs: 15000
+        maxDataPoints: 43200
+    - refId: C
+      relativeTimeRange:
+        from: 0
+        to: 0
+      datasourceUid: __expr__
+      model:
+        refId: C
+        datasource:
+          type: __expr__
+          uid: __expr__
+        type: classic_conditions
+        expression: A
+        conditions:
+        - type: query
+          query:
+            params:
+            - A
+          reducer:
+            type: last
+            params: []
+          evaluator:
+            type: gt
+            params:
+            - 0
+  - uid: mlp-chain-invalid
+    title: Audit chain verification FAILED
+    condition: C
+    for: 2m
+    noDataState: NoData
+    execErrorState: Error
+    labels:
+      severity: critical
+    annotations:
+      summary: Tamper-evident audit chain failed verification - investigate immediately
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        datasource:
+          type: prometheus
+          uid: prometheus
+        expr: audit_chain_valid == 0
+        instant: true
+        range: false
+        intervalMs: 15000
+        maxDataPoints: 43200
+    - refId: C
+      relativeTimeRange:
+        from: 0
+        to: 0
+      datasourceUid: __expr__
+      model:
+        refId: C
+        datasource:
+          type: __expr__
+          uid: __expr__
+        type: classic_conditions
+        expression: A
+        conditions:
+        - type: query
+          query:
+            params:
+            - A
+          reducer:
+            type: last
+            params: []
+          evaluator:
+            type: gt
+            params:
+            - 0
+  - uid: mlp-chain-post-failures
+    title: Event router cannot reach the audit chain
+    condition: C
+    for: 5m
+    noDataState: NoData
+    execErrorState: Error
+    labels:
+      severity: critical
+    annotations:
+      summary: Safety-class events are spooling - audit-anchor unreachable
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        datasource:
+          type: prometheus
+          uid: prometheus
+        expr: increase(mlp_chain_post_failures_total[10m]) > 0
+        instant: true
+        range: false
+        intervalMs: 15000
+        maxDataPoints: 43200
+    - refId: C
+      relativeTimeRange:
+        from: 0
+        to: 0
+      datasourceUid: __expr__
+      model:
+        refId: C
+        datasource:
+          type: __expr__
+          uid: __expr__
+        type: classic_conditions
+        expression: A
+        conditions:
+        - type: query
+          query:
+            params:
+            - A
+          reducer:
+            type: last
+            params: []
+          evaluator:
+            type: gt
+            params:
+            - 0
+  - uid: mlp-unclassified
+    title: Unclassified messages detected
+    condition: C
+    for: 10m
+    noDataState: NoData
+    execErrorState: Error
+    labels:
+      severity: warning
+    annotations:
+      summary: Messages matched no classification rule - review policy.yaml
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        datasource:
+          type: prometheus
+          uid: prometheus
+        expr: increase(mlp_unclassified_total[10m]) > 0
+        instant: true
+        range: false
+        intervalMs: 15000
+        maxDataPoints: 43200
+    - refId: C
+      relativeTimeRange:
+        from: 0
+        to: 0
+      datasourceUid: __expr__
+      model:
+        refId: C
+        datasource:
+          type: __expr__
+          uid: __expr__
+        type: classic_conditions
+        expression: A
+        conditions:
+        - type: query
+          query:
+            params:
+            - A
+          reducer:
+            type: last
+            params: []
+          evaluator:
+            type: gt
+            params:
+            - 0

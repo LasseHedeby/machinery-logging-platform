@@ -1,0 +1,16 @@
+# Runtime data and secrets (created by deploy/install.sh)
+deploy/data/
+deploy/.env
+
+# Python
+**/__pycache__/
+*.pyc
+.venv/
+
+# Backups
+*.tar.gz
+
+# OS / editor noise
+.DS_Store
+*~
+*.swp

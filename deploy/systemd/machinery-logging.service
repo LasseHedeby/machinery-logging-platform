@@ -1,0 +1,17 @@
+[Unit]
+Description=Machinery Logging Platform (Docker Compose)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/machinery-logging/deploy
+ExecStart=/usr/bin/docker compose --env-file .env up
+ExecStop=/usr/bin/docker compose --env-file .env down
+Restart=always
+RestartSec=10
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target

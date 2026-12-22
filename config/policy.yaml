@@ -1,0 +1,58 @@
+# Machinery Logging Platform — classification policy
+# Versioned file. Edited via the MLP Console (admin role) or directly.
+# The event-router hot-reloads this file on change. Every policy change is
+# itself written to the audit chain (intervention.parameter_change).
+#
+# Rules are evaluated in order; the FIRST matching rule wins.
+# Rule match types (can be combined in one rule, all must match):
+#   field:      match on a field of the parsed JSON event (dotted paths allowed)
+#               operators: equals | prefix | in
+#   programname: exact match on the syslog program name (legacy PLCs)
+#   hostname:   exact match on the syslog hostname
+#   source_ip:  string or list, exact match on the sender IP
+#   msg_regex:  regex searched in the raw message text (last resort)
+#
+# classification "safety"     -> Loki (90 days) AND audit-anchor chain store (5+ years, tamper-evident)
+# classification "operational" -> Loki only (90 days)
+# Messages matching no rule get default_classification and rule id "default";
+# they are also written to classified/unclassified.jsonl and raise a metric.
+
+version: "1.0"
+
+# Conservative mode for high-security machines: set to "safety" to over-retain.
+default_classification: operational
+
+rules:
+  # R1: Annex III 1.2.1(f) tracing log — interventions are ALWAYS safety-class.
+  - id: R1
+    match:
+      field: category
+      equals: intervention
+    classification: safety
+
+  # R2: safety-function events (demands, stops) from schema-emitting machines.
+  - id: R2
+    match:
+      field: event_type
+      prefix: "safety."
+    classification: safety
+
+  # R3: legacy safety PLC that cannot emit JSON — classify by syslog program name.
+  - id: R3
+    match:
+      programname: safetyplc
+    classification: safety
+
+  # R4: network logs about the safety PLC maintenance interface (example source rule).
+  - id: R4
+    match:
+      source_ip: "192.168.10.50"
+      msg_regex: "session|login|config"
+    classification: safety
+
+  # R5: everything explicitly operational stays operational (documentation value).
+  - id: R5
+    match:
+      field: category
+      equals: operational
+    classification: operational
