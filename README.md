@@ -89,7 +89,7 @@ Details: [docs/architecture.md](docs/architecture.md) · Project description and
 Prerequisites: a Debian 13 (trixie) machine (VM or bare metal; Debian 12 bookworm also supported) with internet access, and Git. **The install script is the only step that needs a terminal** — everything afterwards is done in the web console.
 
 ```bash
-git clone https://github.com/<your-org>/machinery-logging-platform.git
+git clone https://github.com/LasseHedeby/machinery-logging-platform.git
 cd machinery-logging-platform/deploy
 sudo ./install.sh      # one-time host prep: Docker CE, chrony, ufw, systemd unit, secrets, start stack
 ./smoke-test.sh        # optional end-to-end check
