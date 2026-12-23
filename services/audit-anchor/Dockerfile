@@ -9,6 +9,7 @@ COPY services/audit-anchor/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY services/audit-anchor/chain.py /app/chain.py
+COPY services/audit-anchor/witness.py /app/witness.py
 COPY services/audit-anchor/app.py /app/app.py
 COPY services/audit-anchor/verify.py /app/verify.py
 

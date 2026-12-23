@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(SERVICES, "audit-anchor")))  # f
 
 import chain as ch  # noqa: E402
 import verify as ver  # noqa: E402
+import witness as wit  # noqa: E402
 from common import event_schema as es  # noqa: E402
 
 
@@ -332,6 +333,69 @@ class TestConcurrencyAndLokiVerify(ChainTestBase):
         errs, checked = ver.loki_crosscheck(self.store, "http://loki:3100", 100, frm="not-a-date")
         self.assertTrue(any("invalid --from" in e for e in errs), errs)
         self.assertEqual(checked, 0)
+
+
+class TestEvidenceBundleAndScalableIndex(ChainTestBase):
+    def test_csv_formula_injection_neutralized(self):
+        ev = es.new_event(
+            machine_id="=CMD|' /C calc'!A0",
+            event_type="intervention.access",
+            actor={"type": "user", "id": "+evil", "auth_method": "hmi"},
+            details={"note": "@sum(1,2)"},
+            result="denied",
+        )
+        self.store.append_event(ev, PLATFORM)
+        csv_bytes, _ = self.store.export(fmt="csv")
+        text = csv_bytes.decode("utf-8")
+        self.assertIn("'=CMD|", text)
+        self.assertIn("'+evil", text)
+
+    def test_evidence_bundle_zip_and_offline_verifier(self):
+        import subprocess
+        import zipfile
+        self.append_n(3)
+        self.store.create_anchor()
+        bundle_bytes = self.store.export_evidence_bundle(policy_text="version: '1.0'\n")
+        with tempfile.TemporaryDirectory() as out_dir:
+            zip_path = os.path.join(out_dir, "bundle.zip")
+            with open(zip_path, "wb") as f:
+                f.write(bundle_bytes)
+            extract_dir = os.path.join(out_dir, "extracted")
+            with zipfile.ZipFile(zip_path) as zf:
+                names = set(zf.namelist())
+                self.assertTrue({"intervention-log.json", "intervention-log.csv", "chain.jsonl",
+                                 "anchors.jsonl", "audit_ed25519_public.pem", "policy.yaml",
+                                 "verify_offline.py", "MANIFEST.sha256", "README.txt"} <= names)
+                zf.extractall(extract_dir)
+            r = subprocess.run([sys.executable, os.path.join(extract_dir, "verify_offline.py")],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("VALID", r.stdout)
+
+            # Tamper with intervention-log.csv -> MANIFEST.sha256 must catch it
+            with open(os.path.join(extract_dir, "intervention-log.csv"), "a", encoding="utf-8") as f:
+                f.write("tampered\n")
+            r2 = subprocess.run([sys.executable, os.path.join(extract_dir, "verify_offline.py")],
+                                capture_output=True, text=True)
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertIn("manifest checksum mismatch", r2.stdout)
+
+    def test_sqlite_index_rebuilt_when_missing(self):
+        self.append_n(4)
+        self.assertTrue(os.path.exists(self.store.index_path))
+        os.unlink(self.store.index_path)
+        reopened = ch.ChainStore(self.data, self.keys)
+        self.assertEqual(reopened.stats()["records"], 4)
+        self.assertEqual(len(reopened.records), 4)
+        self.assertTrue(reopened.verify()["valid"])
+
+    def test_rfc3161_request_der_structure(self):
+        digest = b"\xab" * 32
+        der = wit.build_rfc3161_request(digest, nonce=42)
+        self.assertEqual(der[0], 0x30)  # ASN.1 SEQUENCE
+        self.assertIn(digest, der)
+        # SHA-256 OID bytes: 2.16.840.1.101.3.4.2.1
+        self.assertIn(bytes([0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]), der)
 
 
 if __name__ == "__main__":

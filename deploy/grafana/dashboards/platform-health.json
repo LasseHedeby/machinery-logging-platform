@@ -14,7 +14,7 @@
       "title": "Scrape targets up",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
-      "targets": [ { "refId": "A", "expr": "count(up)", "instant": true, "range": false } ],
+      "targets": [ { "refId": "A", "expr": "count(up == 1) or vector(0)", "instant": true, "range": false } ],
       "options": { "reduceOptions": { "calcs": ["last"] }, "colorMode": "value" }
     },
     {
@@ -23,7 +23,7 @@
       "title": "Scrape targets down",
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
-      "targets": [ { "refId": "A", "expr": "count(up == 0)", "instant": true, "range": false } ],
+      "targets": [ { "refId": "A", "expr": "count(up == 0) or vector(0)", "instant": true, "range": false } ],
       "options": { "reduceOptions": { "calcs": ["last"] }, "colorMode": "value" },
       "fieldConfig": {
         "defaults": { "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] } },

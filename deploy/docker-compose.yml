@@ -40,8 +40,11 @@ services:
       - CONSOLE_COOKIE_SECURE=${CONSOLE_COOKIE_SECURE:-true}
       - CONSOLE_VERSION=${CONSOLE_VERSION:-0.1.0}
       - POLICY_FILE=/app/config/policy.yaml
+      - MACHINES_FILE=/app/config/machines.yaml
       - AUDIT_URL=http://audit-anchor:8080
       - AUDIT_INGEST_TOKEN=${AUDIT_INGEST_TOKEN}
+      - MACHINE_PUSH_TOKEN=${MACHINE_PUSH_TOKEN}
+      - LOKI_RETENTION=${LOKI_RETENTION:-2160h}
       - PROMETHEUS_URL=http://prometheus:9090
       - ROUTER_URL=http://event-router:8091
       - GRAFANA_URL=http://grafana:3000
@@ -52,9 +55,18 @@ services:
       - COMPOSE_FILE=/app/deploy/docker-compose.yml
       - ENV_FILE=/app/deploy/.env
       - TZ=${TZ:-UTC}
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     volumes:
       - ./data/console:/data
-      - ../config:/app/config          # rw: console edits policy.yaml
+      - ../config:/app/config          # rw: console edits policy.yaml & machines.yaml
       - .:/app/deploy:ro               # compose file + .env for the update center
       - /var/run/docker.sock:/var/run/docker.sock  # update center only (see docs)
     depends_on:
@@ -83,10 +95,15 @@ services:
       - ./data/mosquitto:/mosquitto/data
 
   machine-sim:
+    profiles: ["demo"]
     build:
       context: ..
       dockerfile: services/machine-sim/Dockerfile
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 64
     environment:
       - MACHINE_ID=${SIM_MACHINE_ID:-press-01}
       - SIM_INTERVAL_SECONDS=${SIM_INTERVAL_SECONDS:-10}
@@ -104,11 +121,43 @@ services:
       - mosquitto
       - rsyslog
 
+  opcua-collector:
+    profiles: ["opcua"]
+    build:
+      context: ..
+      dockerfile: services/opcua-collector/Dockerfile
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 64
+    environment:
+      - OPCUA_ENDPOINT=${OPCUA_ENDPOINT:-}
+      - OPCUA_MACHINE_ID=${OPCUA_MACHINE_ID:-plc-opcua-01}
+      - OPCUA_NODES=${OPCUA_NODES:-[]}
+      - MLP_PUSH_URL=http://event-router:8091/events
+      - MLP_MACHINE_TOKEN=${OPCUA_MACHINE_TOKEN:-}
+      - SPOOL_DIR=/var/lib/mlp-opcua
+      - TZ=${TZ:-UTC}
+    volumes:
+      - ./data/opcua-spool:/var/lib/mlp-opcua
+    depends_on:
+      - event-router
+
   event-router:
     build:
       context: ..
       dockerfile: services/event-router/Dockerfile
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     environment:
       - PORT=8091
       - MQTT_HOST=mosquitto
@@ -117,6 +166,8 @@ services:
       - CLASSIFIED_DIR=/var/log/mlp/classified
       - SPOOL_DIR=/var/log/mlp/spool
       - POLICY_FILE=/app/config/policy.yaml
+      - MACHINES_FILE=/app/config/machines.yaml
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-90}
       - AUDIT_URL=http://audit-anchor:8080
       - AUDIT_INGEST_TOKEN=${AUDIT_INGEST_TOKEN}
       - MACHINE_PUSH_TOKEN=${MACHINE_PUSH_TOKEN}
@@ -131,17 +182,30 @@ services:
       - rsyslog
       - audit-anchor
 
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    restart: unless-stopped
+    environment:
+      - CONTAINERS=1
+      - EVENTS=1
+      - INFO=1
+      - POST=0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
   alloy:
     image: grafana/alloy:v1.23.0
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     command: run --server.http.listen-addr=0.0.0.0:12345 --storage.path=/var/lib/alloy/data /etc/alloy/config.alloy
     volumes:
       - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
       - ./data/logs:/var/log/mlp:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
     depends_on:
       - loki
       - event-router
+      - socket-proxy
 
   loki:
     image: grafana/loki:3.7.11
@@ -160,17 +224,31 @@ services:
       context: ..
       dockerfile: services/audit-anchor/Dockerfile
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     environment:
       - PORT=8080
       - AUDIT_DATA_DIR=/data
       - AUDIT_KEYS_DIR=/keys
+      - POLICY_FILE=/app/config/policy.yaml
       - AUDIT_INGEST_TOKEN=${AUDIT_INGEST_TOKEN}
       - ANCHOR_INTERVAL_SECONDS=${ANCHOR_INTERVAL_SECONDS:-300}
       - VERIFY_INTERVAL_SECONDS=${VERIFY_INTERVAL_SECONDS:-60}
+      - WITNESS_WEBHOOK_URL=${WITNESS_WEBHOOK_URL:-}
+      - WITNESS_WEBHOOK_TOKEN=${WITNESS_WEBHOOK_TOKEN:-}
+      - WITNESS_TSA_URL=${WITNESS_TSA_URL:-}
       - TZ=${TZ:-UTC}
     volumes:
       - ./data/audit:/data
       - ./data/audit-keys:/keys
+      - ../config:/app/config:ro
     ports:
       - "127.0.0.1:8080:8080"
 

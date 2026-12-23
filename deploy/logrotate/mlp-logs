@@ -1,0 +1,11 @@
+/opt/machinery-logging/deploy/data/logs/incoming/syslog.log
+/opt/machinery-logging/deploy/data/logs/classified/*.jsonl {
+    daily
+    rotate 90
+    maxage 90
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}

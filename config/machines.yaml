@@ -1,0 +1,21 @@
+# Machinery Logging Platform — Machine Registry
+# Versioned file. Managed via the MLP Console (admin role) or directly.
+# Hot-reloaded by event-router for per-machine push tokens, expected IP checks,
+# and silent-machine heartbeat monitoring (EU 2023/1230 logger availability).
+#
+# Fields per machine:
+#   id                        unique machine_id matching event envelopes
+#   description               human-readable asset description
+#   expected_ip               optional expected source IP (raises metric on mismatch)
+#   heartbeat_timeout_seconds max silence before mlp_machine_silent=1 (0 = disabled)
+#   token_sha256              optional SHA-256 of per-machine X-Machine-Token
+#   enabled                   true|false
+
+version: "1.0"
+machines:
+  - id: press-01
+    description: "Simulated hydraulic press (demo)"
+    expected_ip: ""
+    heartbeat_timeout_seconds: 300
+    token_sha256: ""
+    enabled: true

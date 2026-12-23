@@ -58,14 +58,14 @@ loki.process "events" {
   }
 }
 
-// Platform's own container logs (read-only docker socket; see security notes).
-// Per-container relabeling (container_name label) is a roadmap refinement.
+// Platform's own container logs via restricted read-only Docker socket proxy
+// (alloy never mounts /var/run/docker.sock directly).
 discovery.docker "platform" {
-  host = "unix:///var/run/docker.sock"
+  host = "tcp://socket-proxy:2375"
 }
 
 loki.source.docker "platform" {
-  host       = "unix:///var/run/docker.sock"
+  host       = "tcp://socket-proxy:2375"
   targets    = discovery.docker.platform.targets
   labels     = { job = "platform" }
   forward_to = [loki.write.loki.receiver]

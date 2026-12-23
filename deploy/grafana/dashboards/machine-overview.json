@@ -17,7 +17,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (event_type) (count_over_time({job=\"mlp/events\"}[5m]))",
+          "expr": "sum by (event_type) (count_over_time({job=\"mlp/events\",classification!=\"unclassified\"}[5m]))",
           "legendFormat": "{{event_type}}",
           "queryType": "range"
         }
@@ -73,7 +73,7 @@
       "datasource": { "type": "loki", "uid": "loki" },
       "gridPos": { "h": 10, "w": 24, "x": 0, "y": 8 },
       "targets": [
-        { "refId": "A", "expr": "{job=\"mlp/events\"}", "queryType": "range" }
+        { "refId": "A", "expr": "{job=\"mlp/events\",classification!=\"unclassified\"}", "queryType": "range" }
       ],
       "options": { "showTime": true, "showLabels": false, "showCommonLabels": false, "wrapLogMessage": true, "prettifyLogMessage": true, "enableLogDetails": true, "dedupStrategy": "none" }
     },

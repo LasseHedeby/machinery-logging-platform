@@ -1,5 +1,6 @@
 """HTML layout and helpers for the MLP Console (server-rendered, no JS framework)."""
 import html
+import urllib.parse
 
 CSS = """
 :root { --bg:#0f1419; --panel:#1a2230; --border:#2c3a4d; --text:#e6edf3; --muted:#8b98a9;
@@ -44,6 +45,11 @@ button.link-btn:hover { text-decoration:underline; }
 .msg { padding:10px 14px; border-radius:6px; margin:0 0 14px; font-size:14px; }
 .msg.ok { background:#12261a; border:1px solid var(--ok); }
 .msg.err { background:#2a1214; border:1px solid var(--err); }
+.msg.warn { background:#2b2210; border:1px solid var(--warn); }
+.badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; }
+.badge.ok { background:#12261a; color:var(--ok); border:1px solid var(--ok); }
+.badge.err { background:#2a1214; color:var(--err); border:1px solid var(--err); }
+.badge.warn { background:#2b2210; color:var(--warn); border:1px solid var(--warn); }
 pre { background:#0b1118; border:1px solid var(--border); border-radius:6px; padding:12px;
       overflow-x:auto; font-size:12px; }
 .login-box { max-width:360px; margin:8vh auto; background:var(--panel); border:1px solid var(--border);
@@ -56,10 +62,12 @@ footer { padding:16px 22px; color:var(--muted); font-size:12px; border-top:1px s
 
 NAV = [
     ("/", "Status", {"admin", "operator", "auditor", "viewer"}),
+    ("/machines", "Machines", {"admin", "operator", "auditor", "viewer"}),
     ("/policy", "Classification policy", {"admin"}),
     ("/users", "Users", {"admin"}),
     ("/compliance", "Compliance read-out", {"admin", "auditor"}),
     ("/updates", "Updates", {"admin"}),
+    ("/account", "Account", {"admin", "operator", "auditor", "viewer"}),
 ]
 
 EXTERNAL_LINKS = [
@@ -78,11 +86,12 @@ def layout(title, body, user=None, active="/", message=None, csrf_token="", host
         role = user["r"]
         items = [f'<a href="{href}"{" class=\"active\"" if href == active else ""}>{esc(label)}</a>'
                  for href, label, roles in NAV if role in roles]
-        host_only = (host or "localhost").split(":")[0]
+        parsed_host = urllib.parse.urlsplit("//" + (host or "localhost")).hostname or "localhost"
+        host_fmt = f"[{parsed_host}]" if ":" in parsed_host else parsed_host
         for href, label, roles in EXTERNAL_LINKS:
             if role not in roles:
                 continue
-            resolved = f"https://{host_only}{href}/" if href.startswith(":") else href
+            resolved = f"https://{host_fmt}{href}/" if href.startswith(":") else href
             items.append(f'<a href="{esc(resolved)}" target="_blank" rel="noopener">{esc(label)} &#8599;</a>')
         nav_html = f'<nav>{"".join(items)}</nav>'
         user_html = (f'<span class="user">{esc(user["u"])} '

@@ -8,8 +8,26 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-ARCHIVE="${1:?usage: sudo ./restore.sh <backup.tar.gz>}"
+ARCHIVE="${1:?usage: sudo ./restore.sh <backup.tar.gz|.tar.gz.enc|.tar.gz.age>}"
 [[ -f "$ARCHIVE" ]] || { echo "archive not found: $ARCHIVE" >&2; exit 1; }
+
+TMP_ARCHIVE=""
+cleanup_tmp() { [[ -n "$TMP_ARCHIVE" ]] && rm -f "$TMP_ARCHIVE"; }
+trap cleanup_tmp EXIT
+
+if [[ "$ARCHIVE" == *.enc ]]; then
+  : "${BACKUP_PASSPHRASE:?set BACKUP_PASSPHRASE to decrypt .enc backup}"
+  TMP_ARCHIVE=$(mktemp /tmp/mlp-restore.XXXXXX.tar.gz)
+  chmod 600 "$TMP_ARCHIVE"
+  openssl enc -d -aes-256-cbc -pbkdf2 -in "$ARCHIVE" -out "$TMP_ARCHIVE" -pass env:BACKUP_PASSPHRASE
+  ARCHIVE="$TMP_ARCHIVE"
+elif [[ "$ARCHIVE" == *.age ]]; then
+  : "${BACKUP_AGE_IDENTITY:?set BACKUP_AGE_IDENTITY path to decrypt .age backup}"
+  TMP_ARCHIVE=$(mktemp /tmp/mlp-restore.XXXXXX.tar.gz)
+  chmod 600 "$TMP_ARCHIVE"
+  age -d -i "$BACKUP_AGE_IDENTITY" -o "$TMP_ARCHIVE" "$ARCHIVE"
+  ARCHIVE="$TMP_ARCHIVE"
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"

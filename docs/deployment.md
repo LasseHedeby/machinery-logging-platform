@@ -13,7 +13,7 @@ Target: **Debian 13 (trixie)** VM or dedicated hardware. Debian 12 (bookworm) is
 
 ```bash
 # on the target host, as a sudo user:
-git clone https://github.com/<your-org>/machinery-logging-platform.git
+git clone https://github.com/LasseHedeby/machinery-logging-platform.git
 cd machinery-logging-platform/deploy
 sudo ./install.sh
 ```

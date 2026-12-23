@@ -28,6 +28,7 @@ trap cleanup EXIT
 mkdir -p "$T/logs/incoming" "$T/logs/classified" "$T/logs/spool" "$T/audit" "$T/keys"
 touch "$T/logs/incoming/syslog.log"
 cp "$REPO/config/policy.yaml" "$T/policy.yaml"
+cp "$REPO/config/machines.yaml" "$T/machines.yaml"
 
 # ---------------------------------------------------------------- craft events
 python3 - "$T" <<'PY'
@@ -51,12 +52,14 @@ PY
 
 # ---------------------------------------------------------------- start services
 PYTHONPATH="$REPO/services" PORT=$PORT_A AUDIT_DATA_DIR="$T/audit" AUDIT_KEYS_DIR="$T/keys" \
+  POLICY_FILE="$T/policy.yaml" \
   AUDIT_INGEST_TOKEN=testtoken ANCHOR_INTERVAL_SECONDS=3600 VERIFY_INTERVAL_SECONDS=3600 \
   python3 "$REPO/services/audit-anchor/app.py" > "$T/audit.log" 2>&1 &
 echo $! > "$T/audit.pid"
 
 PYTHONPATH="$REPO/services" PORT=$PORT_R SYSLOG_FILE="$T/logs/incoming/syslog.log" \
   CLASSIFIED_DIR="$T/logs/classified" SPOOL_DIR="$T/logs/spool" POLICY_FILE="$T/policy.yaml" \
+  MACHINES_FILE="$T/machines.yaml" \
   AUDIT_URL="http://127.0.0.1:$PORT_A" AUDIT_INGEST_TOKEN=testtoken MACHINE_PUSH_TOKEN=pushtoken \
   MQTT_HOST=127.0.0.1 MQTT_PORT=1 \
   python3 "$REPO/services/event-router/app.py" > "$T/router.log" 2>&1 &
@@ -64,7 +67,8 @@ echo $! > "$T/router.pid"
 
 PYTHONPATH="$REPO/services" PORT=$PORT_C CONSOLE_DB="$T/console.db" CONSOLE_SECRET_KEY=testsecretkey \
   CONSOLE_ADMIN_PASSWORD=adminpass123 CONSOLE_COOKIE_SECURE=false POLICY_FILE="$T/policy.yaml" \
-  AUDIT_URL="http://127.0.0.1:$PORT_A" AUDIT_INGEST_TOKEN=testtoken \
+  MACHINES_FILE="$T/machines.yaml" \
+  AUDIT_URL="http://127.0.0.1:$PORT_A" AUDIT_INGEST_TOKEN=testtoken MACHINE_PUSH_TOKEN=pushtoken \
   ROUTER_URL="http://127.0.0.1:$PORT_R" PROMETHEUS_URL="http://127.0.0.1:9" \
   GRAFANA_URL="http://127.0.0.1:9" GRAFANA_ADMIN_PASSWORD=x GITHUB_REPO="" \
   DEPLOY_DIR="$T" COMPOSE_FILE="$T/nope.yml" \
@@ -143,6 +147,22 @@ CODE=$(curl -sk -o /dev/null -w "%{http_code}" -c "$T/cookies.txt" -X POST "$C/l
 [[ "$CODE" == "303" ]] && ok "console login redirects (303)" || bad "login returned $CODE"
 CODE=$(curl -sk -b "$T/cookies.txt" -o "$T/status.html" -w "%{http_code}" "$C/")
 [[ "$CODE" == "200" ]] && grep -q "Platform status" "$T/status.html" && ok "status page renders" || bad "status page failed ($CODE)"
+grep -q 'href="https://127.0.0.1:9443/"' "$T/status.html" && ok "Portainer navbar link resolves to https://<host>:9443/" || bad "Portainer navbar link broken"
+
+# Alert webhook persistence + active alert banner
+curl -sk -X POST "$C/api/alerts" -H "Content-Type: application/json" \
+  -d '{"alerts":[{"status":"firing","labels":{"alertname":"smoke-test-alert","severity":"warning"},"annotations":{"summary":"test banner"}}]}' >/dev/null
+curl -sk -b "$T/cookies.txt" "$C/" | grep -q "smoke-test-alert" && ok "active alert banner renders on status page" || bad "alert banner missing"
+
+# Authority Evidence Bundle ZIP + offline verification
+curl -sk -X POST -H "X-Ingest-Token: testtoken" "$A/anchor" >/dev/null
+curl -sk "$A/export/bundle" -o "$T/bundle.zip"
+python3 - "$T/bundle.zip" "$T/bundle_out" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    zf.extractall(sys.argv[2])
+PY
+python3 "$T/bundle_out/verify_offline.py" >/dev/null 2>&1 && ok "Authority Evidence Bundle verifies offline" || bad "evidence bundle offline verify failed"
 CODE=$(curl -sk -b "$T/cookies.txt" -o "$T/comp.html" -w "%{http_code}" "$C/compliance")
 [[ "$CODE" == "200" ]] && grep -q "VALID" "$T/comp.html" && ok "compliance page shows VALID chain" || bad "compliance page failed ($CODE)"
 CODE=$(curl -sk -o /dev/null -w "%{http_code}" "$C/")
@@ -158,6 +178,46 @@ CODE=$(curl -sk -b "$T/cookies.txt" -o /dev/null -w "%{http_code}" "$C/logout")
 [[ "$CODE" == "405" ]] && ok "GET /logout rejected (405)" || bad "GET /logout returned $CODE"
 
 CSRF=$(curl -sk -b "$T/cookies.txt" "$C/policy" | grep -o 'name="csrf_token" value="[^"]*"' | head -1 | cut -d'"' -f4)
+# Policy dry-run must evaluate recent logs WITHOUT saving policy
+DRY=$(curl -sk -b "$T/cookies.txt" -X POST "$C/policy" \
+  --data-urlencode "csrf_token=$CSRF" \
+  --data-urlencode "submit_action=dry_run" \
+  --data-urlencode "version=9.9" \
+  --data-urlencode "default_classification=operational" \
+  --data-urlencode "rule_id=R1" --data-urlencode "rule_class=safety" \
+  --data-urlencode 'rule_match={"field":"category","equals":"intervention"}')
+echo "$DRY" | grep -q "Policy dry-run preview" && ! grep -q "9.9" "$T/policy.yaml" \
+  && ok "policy dry-run previews impact without saving" || bad "policy dry-run failed"
+
+# Machine registry + per-machine push token
+M_HTML=$(curl -sk -b "$T/cookies.txt" -X POST "$C/machines/save" \
+  --data-urlencode "csrf_token=$CSRF" \
+  --data-urlencode "machine_id=press-02" \
+  --data-urlencode "description=Test press 2" \
+  --data-urlencode "heartbeat_timeout_seconds=120" \
+  --data-urlencode "generate_token=yes")
+M_TOK=$(echo "$M_HTML" | grep -o 'mlpm_[0-9a-f]\{48\}' | head -1)
+sleep 2
+if [[ -n "$M_TOK" ]]; then
+  ok "per-machine token generated via Console -> Machines"
+  CODE=$(curl -sk -o /dev/null -w "%{http_code}" -X POST "$R/events" \
+    -H "X-Machine-Token: $M_TOK" -H "Content-Type: application/json" \
+    -d "$(sed 's/press-01/press-02/g' "$T/syslog_op.json")")
+  [[ "$CODE" == "202" ]] && ok "per-machine token accepted for its own machine_id (202)" || bad "per-machine token returned $CODE"
+  CODE=$(curl -sk -o /dev/null -w "%{http_code}" -X POST "$R/events" \
+    -H "X-Machine-Token: $M_TOK" -H "Content-Type: application/json" \
+    --data-binary @"$T/syslog_op.json")
+  [[ "$CODE" == "401" ]] && ok "per-machine token rejected for different machine_id (401)" || bad "wrong-machine token returned $CODE"
+else
+  bad "failed to generate per-machine token"
+fi
+
+# Console backup snapshot download
+curl -sk -b "$T/cookies.txt" -X POST "$C/compliance/backup" \
+  --data-urlencode "csrf_token=$CSRF" -o "$T/snap.tar.gz"
+SNAP_LIST=$(tar tzf "$T/snap.tar.gz" 2>/dev/null || true)
+echo "$SNAP_LIST" | grep -q "mlp-evidence-bundle.zip" \
+  && ok "console backup snapshot tar.gz contains evidence bundle" || bad "backup snapshot invalid"
 CODE=$(curl -sk -b "$T/cookies.txt" -o /dev/null -w "%{http_code}" -X POST "$C/policy" \
   --data-urlencode "csrf_token=$CSRF" \
   --data-urlencode "version=1.1" \
@@ -216,6 +276,17 @@ CODE=$(curl -sk -o /dev/null -w "%{http_code}" "$C/auth/verify?scope=grafana")
 [[ "$CODE" == "401" ]] && ok "forward_auth rejects anonymous (401)" || bad "forward_auth anonymous returned $CODE"
 HDRS=$(curl -sk -D - -o /dev/null -b "$T/aud.txt" -H "X-Original-URL: /grafana/" "$C/auth/verify?scope=grafana")
 echo "$HDRS" | grep -qi "X-MLP-User: auditor1" && ok "forward_auth injects X-MLP-User header" || bad "X-MLP-User header missing"
+
+# Self-service password change revokes old session cookie
+AUD_CSRF=$(curl -sk -b "$T/aud.txt" "$C/account" | grep -o 'name="csrf_token" value="[^"]*"' | head -1 | cut -d'"' -f4)
+CODE=$(curl -sk -b "$T/aud.txt" -o /dev/null -w "%{http_code}" -X POST "$C/account" \
+  --data-urlencode "csrf_token=$AUD_CSRF" \
+  --data-urlencode "current_password=AuditorPass123" \
+  --data-urlencode "new_password=AuditorNewPass456" \
+  --data-urlencode "confirm_password=AuditorNewPass456")
+[[ "$CODE" == "303" ]] && ok "user changed own password via /account (303)" || bad "/account password change returned $CODE"
+CODE=$(curl -sk -b "$T/aud.txt" -o /dev/null -w "%{http_code}" "$C/compliance")
+[[ "$CODE" == "303" ]] && ok "old session cookie revoked immediately after password change" || bad "revoked cookie still returned $CODE"
 
 # ---------------------------------------------------------------- 9. tamper detection live
 echo "== tamper simulation =="

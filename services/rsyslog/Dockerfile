@@ -1,9 +1,9 @@
 FROM debian:13-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends rsyslog \
+    && apt-get install -y --no-install-recommends rsyslog rsyslog-gnutls \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /var/log/mlp/incoming /var/log/mlp/rsyslog-queue
+    && mkdir -p /var/log/mlp/incoming /var/log/mlp/rsyslog-queue /etc/rsyslog.d /etc/rsyslog/certs
 
 COPY services/rsyslog/rsyslog.conf /etc/rsyslog.conf
 

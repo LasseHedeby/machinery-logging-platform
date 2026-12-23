@@ -9,6 +9,9 @@ Endpoints:
   GET  /pubkey                      Ed25519 public key (PEM)
   GET  /verify                      full verification report (reads from disk)
   GET  /export/interventions        CSV/JSON read-out (?format=&machine_id=&from=&to=)
+  GET  /export/bundle               Self-contained Authority Evidence Bundle (.zip)
+  GET  /witnesses                   External anchor witness log
+  GET  /storage                     Chain storage & growth stats
   GET  /metrics                     Prometheus metrics
 """
 import hmac
@@ -20,13 +23,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 import chain as ch
+import witness as wit
 from common import event_schema as es
 
 DATA_DIR = os.environ.get("AUDIT_DATA_DIR", "/data")
 KEYS_DIR = os.environ.get("AUDIT_KEYS_DIR", "/keys")
+POLICY_FILE = os.environ.get("POLICY_FILE", "/app/config/policy.yaml")
 TOKEN = os.environ.get("AUDIT_INGEST_TOKEN", "")
 ANCHOR_INTERVAL = int(os.environ.get("ANCHOR_INTERVAL_SECONDS", "300"))
 VERIFY_INTERVAL = int(os.environ.get("VERIFY_INTERVAL_SECONDS", "60"))
+WITNESS_WEBHOOK_URL = os.environ.get("WITNESS_WEBHOOK_URL", "").strip()
+WITNESS_WEBHOOK_TOKEN = os.environ.get("WITNESS_WEBHOOK_TOKEN", "").strip()
+WITNESS_TSA_URL = os.environ.get("WITNESS_TSA_URL", "").strip()
 MAX_BODY = 1024 * 1024
 
 store = ch.ChainStore(DATA_DIR, KEYS_DIR, create_keys=True)
@@ -37,12 +45,42 @@ state = {
     "ingest_duplicates_total": 0,
     "ingest_rejected_total": 0,
     "anchors_created_total": 0,
+    "witness_success_total": 0,
+    "witness_failures_total": 0,
 }
 stop_event = threading.Event()
 
 
 def log(msg):
     print(f"[audit-anchor] {es.utc_now_iso()} {msg}", flush=True)
+
+
+def dispatch_witness(anchor):
+    """Send a newly sealed anchor to any configured external witness(es)."""
+    if not anchor:
+        return
+    if WITNESS_WEBHOOK_URL:
+        try:
+            rec = wit.witness_webhook(anchor, WITNESS_WEBHOOK_URL, WITNESS_WEBHOOK_TOKEN)
+            wit.append_witness_record(DATA_DIR, rec)
+            with state_lock:
+                state["witness_success_total"] += 1
+            log(f"witnessed anchor seq={anchor['anchor_seq']} via webhook")
+        except Exception as e:
+            with state_lock:
+                state["witness_failures_total"] += 1
+            log(f"webhook witness failed for anchor seq={anchor['anchor_seq']}: {e}")
+    if WITNESS_TSA_URL:
+        try:
+            rec = wit.witness_rfc3161(anchor, WITNESS_TSA_URL)
+            wit.append_witness_record(DATA_DIR, rec)
+            with state_lock:
+                state["witness_success_total"] += 1
+            log(f"witnessed anchor seq={anchor['anchor_seq']} via RFC3161 TSA")
+        except Exception as e:
+            with state_lock:
+                state["witness_failures_total"] += 1
+            log(f"RFC3161 witness failed for anchor seq={anchor['anchor_seq']}: {e}")
 
 
 def background_loop():
@@ -58,6 +96,7 @@ def background_loop():
                     with state_lock:
                         state["anchors_created_total"] += 1
                     log(f"anchor seq={anchor['anchor_seq']} last_seq={anchor['last_seq']}")
+                    dispatch_witness(anchor)
             if now - last_verify >= VERIFY_INTERVAL:
                 report = store.verify()
                 with state_lock:
@@ -161,6 +200,32 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, data, ctype, {
                     "Content-Disposition": f'attachment; filename="intervention-log.{ext}"'
                 })
+            elif path == "/export/bundle":
+                policy_text = None
+                if POLICY_FILE and os.path.exists(POLICY_FILE):
+                    try:
+                        policy_text = open(POLICY_FILE, "r", encoding="utf-8").read()
+                    except OSError:
+                        policy_text = None
+                bundle = store.export_evidence_bundle(
+                    machine_id=(qs.get("machine_id") or [None])[0],
+                    frm=(qs.get("from") or [None])[0],
+                    to=(qs.get("to") or [None])[0],
+                    policy_text=policy_text,
+                )
+                self._send(200, bundle, "application/zip", {
+                    "Content-Disposition": 'attachment; filename="mlp-evidence-bundle.zip"'
+                })
+            elif path == "/witnesses":
+                recs = wit.read_witness_records(DATA_DIR, limit=100)
+                self._send(200, {
+                    "witnesses": recs,
+                    "count": len(recs),
+                    "webhook_configured": bool(WITNESS_WEBHOOK_URL),
+                    "tsa_configured": bool(WITNESS_TSA_URL),
+                })
+            elif path == "/storage":
+                self._send(200, store.storage_stats())
             elif path == "/metrics":
                 self._send(200, self._metrics(), "text/plain; version=0.0.4")
             else:
@@ -218,6 +283,7 @@ class Handler(BaseHTTPRequestHandler):
                 if anchor:
                     with state_lock:
                         state["anchors_created_total"] += 1
+                    dispatch_witness(anchor)
                     self._send(201, anchor)
                 else:
                     self._send(200, {"message": "no new records since last anchor"})
@@ -230,6 +296,7 @@ class Handler(BaseHTTPRequestHandler):
     # -------------------------------------------------------------- metrics
     def _metrics(self):
         st = store.stats()
+        sstats = store.storage_stats()
         with state_lock:
             cached = state["verify"] or {}
             lines = [
@@ -242,6 +309,9 @@ class Handler(BaseHTTPRequestHandler):
                 "# HELP audit_anchors_total Number of signed anchors.",
                 "# TYPE audit_anchors_total gauge",
                 f"audit_anchors_total {st['anchors']}",
+                "# HELP audit_chain_bytes Size of chain.jsonl on disk in bytes.",
+                "# TYPE audit_chain_bytes gauge",
+                f"audit_chain_bytes {sstats['chain_bytes']}",
                 "# HELP audit_ingest_total Ingest requests processed.",
                 "# TYPE audit_ingest_total counter",
                 f"audit_ingest_total {state['ingest_total']}",
@@ -254,6 +324,12 @@ class Handler(BaseHTTPRequestHandler):
                 "# HELP audit_anchors_created_total Anchors created by this process.",
                 "# TYPE audit_anchors_created_total counter",
                 f"audit_anchors_created_total {state['anchors_created_total']}",
+                "# HELP audit_witness_success_total Successful external anchor witness posts.",
+                "# TYPE audit_witness_success_total counter",
+                f"audit_witness_success_total {state['witness_success_total']}",
+                "# HELP audit_witness_failures_total Failed external anchor witness posts.",
+                "# TYPE audit_witness_failures_total counter",
+                f"audit_witness_failures_total {state['witness_failures_total']}",
             ]
             last_anchor = st["last_anchor"]
             if last_anchor:

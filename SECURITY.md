@@ -4,8 +4,7 @@
 
 Please **do not** report security vulnerabilities through public GitHub issues.
 
-- Use GitHub's *Private vulnerability reporting* on this repository (Security → Advisories), or
-- email the maintainers at: **security@<your-domain>**(replace with the project's contact before publishing).
+- Use GitHub's *Private vulnerability reporting* on this repository (`https://github.com/LasseHedeby/machinery-logging-platform/security/advisories/new`).
 
 Include: affected version/commit, steps to reproduce, impact, and any suggested fix. You will receive an acknowledgement within a few days; we aim to coordinate a fix and disclosure timeline with you.
 

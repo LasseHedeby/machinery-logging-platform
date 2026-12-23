@@ -10,12 +10,14 @@ import yaml
 
 AUDIT_URL = os.environ.get("AUDIT_URL", "http://audit-anchor:8080").rstrip("/")
 AUDIT_TOKEN = os.environ.get("AUDIT_INGEST_TOKEN", "")
+MACHINE_PUSH_TOKEN = os.environ.get("MACHINE_PUSH_TOKEN", "")
 PROMETHEUS_URL = os.environ.get("PROMETHEUS_URL", "http://prometheus:9090").rstrip("/")
 ROUTER_URL = os.environ.get("ROUTER_URL", "http://event-router:8091").rstrip("/")
 GRAFANA_URL = os.environ.get("GRAFANA_URL", "http://grafana:3000").rstrip("/")
 GRAFANA_ADMIN_USER = os.environ.get("GRAFANA_ADMIN_USER", "admin")
 GRAFANA_ADMIN_PASSWORD = os.environ.get("GRAFANA_ADMIN_PASSWORD", "")
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "")
+LOKI_RETENTION = os.environ.get("LOKI_RETENTION", "2160h")
 DEPLOY_DIR = os.environ.get("DEPLOY_DIR", "/app/deploy")
 COMPOSE_FILE = os.environ.get("COMPOSE_FILE", os.path.join(DEPLOY_DIR, "docker-compose.yml"))
 ENV_FILE = os.environ.get("ENV_FILE", os.path.join(DEPLOY_DIR, ".env"))
@@ -64,19 +66,37 @@ def audit_anchors():
     return http_json(AUDIT_URL + "/anchors")
 
 
+def audit_witnesses():
+    return http_json(AUDIT_URL + "/witnesses")
+
+
+def audit_storage():
+    return http_json(AUDIT_URL + "/storage")
+
+
 def audit_post_event(event):
-    """Post a console action to the audit chain. Returns (ok, info)."""
+    """Post a console action to the audit chain (and mirror to event-router/Loki). Returns (ok, info)."""
     if not AUDIT_TOKEN:
         return False, "no AUDIT_INGEST_TOKEN configured"
+    ok, info = False, ""
     try:
-        status, body = http_json(AUDIT_URL + "/ingest", method="POST",
-                                 payload={"event": event, "platform": {
-                                     "classification": "safety", "matched_rule_id": "R1",
-                                     "source": "console"}},
-                                 headers={"X-Ingest-Token": AUDIT_TOKEN})
-        return status in (200, 201), f"status={status}"
+        status, _body = http_json(AUDIT_URL + "/ingest", method="POST",
+                                  payload={"event": event, "platform": {
+                                      "classification": "safety", "matched_rule_id": "R1",
+                                      "source": "console"}},
+                                  headers={"X-Ingest-Token": AUDIT_TOKEN})
+        ok, info = status in (200, 201), f"status={status}"
     except Exception as e:
-        return False, str(e)
+        ok, info = False, str(e)
+    # Best-effort mirror to event-router so platform-console actions also appear
+    # in Loki / Grafana's "Platform console actions" panel (chain deduplicates on event_id).
+    if MACHINE_PUSH_TOKEN:
+        try:
+            http_json(ROUTER_URL + "/events", method="POST", payload=event,
+                      headers={"X-Machine-Token": MACHINE_PUSH_TOKEN}, timeout=3)
+        except Exception:
+            pass
+    return ok, info
 
 
 # ------------------------------------------------------------- prometheus
@@ -113,6 +133,20 @@ def prom_query_all(promql):
 # ------------------------------------------------------------- event-router
 def router_health():
     return http_json(ROUTER_URL + "/health")
+
+
+def router_machines_status():
+    return http_json(ROUTER_URL + "/machines/status")
+
+
+def router_policy_dry_run(policy):
+    return http_json(
+        ROUTER_URL + "/policy/dry-run",
+        method="POST",
+        payload={"policy": policy},
+        headers={"X-Ingest-Token": AUDIT_TOKEN},
+        timeout=10,
+    )
 
 
 def router_metrics():

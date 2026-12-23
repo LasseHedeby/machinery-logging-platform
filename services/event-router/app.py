@@ -14,8 +14,11 @@ Processing per message:
   5. if classification == "safety": enqueue to the audit-anchor chain
      (WAL spool + retry + idempotent ingest)
 
-HTTP :8091 -> GET /health, GET /metrics, POST /events
+HTTP :8091 -> GET /health, GET /metrics, GET /machines/status,
+              POST /events, POST /policy/dry-run
 """
+from collections import deque
+from datetime import datetime, timezone
 import hmac
 import json
 import os
@@ -27,6 +30,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from common import event_schema as es
+from common import machines as mach
 from common import policy as pol
 
 MQTT_HOST = os.environ.get("MQTT_HOST", "mosquitto")
@@ -35,16 +39,22 @@ SYSLOG_FILE = os.environ.get("SYSLOG_FILE", "/var/log/mlp/incoming/syslog.log")
 CLASSIFIED_DIR = os.environ.get("CLASSIFIED_DIR", "/var/log/mlp/classified")
 SPOOL_DIR = os.environ.get("SPOOL_DIR", "/var/log/mlp/spool")
 POLICY_FILE = os.environ.get("POLICY_FILE", "/app/config/policy.yaml")
+MACHINES_FILE = os.environ.get("MACHINES_FILE", "/app/config/machines.yaml")
 AUDIT_URL = os.environ.get("AUDIT_URL", "http://audit-anchor:8080").rstrip("/")
 AUDIT_TOKEN = os.environ.get("AUDIT_INGEST_TOKEN", "")
 PUSH_TOKEN = os.environ.get("MACHINE_PUSH_TOKEN", "")
+LOG_MAX_BYTES = int(os.environ.get("LOG_MAX_BYTES", str(100 * 1024 * 1024)))
+LOG_RETENTION_DAYS = int(os.environ.get("LOG_RETENTION_DAYS", "90"))
 PORT = int(os.environ.get("PORT", "8091"))
+STARTED_AT = time.time()
 
 os.makedirs(CLASSIFIED_DIR, exist_ok=True)
 os.makedirs(SPOOL_DIR, exist_ok=True)
 
 write_lock = threading.Lock()
 state_lock = threading.Lock()
+recent_records = deque(maxlen=100)
+machine_runtime = {}  # machine_id -> {last_seen, last_ip, event_count, unexpected_ip_count}
 metrics = {
     "events_total": {},        # classification -> count
     "unclassified_total": 0,
@@ -68,33 +78,64 @@ def bump(name, label=None, n=1):
             metrics[name][label] = metrics.get(name, {}).get(label, 0) + n
 
 
-# --------------------------------------------------------------- policy hot reload
+# --------------------------------------------------------------- policy + machines hot reload
 class PolicyHolder:
     def __init__(self, path):
         self.path = path
+        self._lock = threading.Lock()
         self._mtime = 0
+        self._last_check = 0.0
         self.policy = {"version": "0", "default_classification": "operational", "rules": []}
         self.reload(force=True)
 
     def reload(self, force=False):
-        try:
-            mtime = os.path.getmtime(self.path)
-        except OSError:
-            return
-        if force or mtime != self._mtime:
+        with self._lock:
             try:
-                self.policy = pol.load_policy(self.path)
-                self._mtime = mtime
-                bump("policy_reloads_total")
-                log(f"policy loaded: version={self.policy.get('version')} rules={len(self.policy.get('rules', []))}")
-            except Exception as e:
-                log(f"policy reload failed (keeping previous): {e}")
+                mtime = os.path.getmtime(self.path)
+            except OSError:
+                return
+            if force or mtime != self._mtime:
+                try:
+                    self.policy = pol.load_policy(self.path)
+                    self._mtime = mtime
+                    bump("policy_reloads_total")
+                    log(f"policy loaded: version={self.policy.get('version')} rules={len(self.policy.get('rules', []))}")
+                except Exception as e:
+                    log(f"policy reload failed (keeping previous): {e}")
+
+    def maybe_reload(self):
+        self.reload()
+
+
+class MachinesHolder:
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._mtime = 0
+        self._last_check = 0.0
+        self.registry = mach.default_registry()
+        self.reload(force=True)
+
+    def reload(self, force=False):
+        with self._lock:
+            try:
+                mtime = os.path.getmtime(self.path)
+            except OSError:
+                return
+            if force or mtime != self._mtime:
+                try:
+                    self.registry = mach.load_registry(self.path)
+                    self._mtime = mtime
+                    log(f"machines registry loaded: {len(self.registry.get('machines', []))} machines")
+                except Exception as e:
+                    log(f"machines registry reload failed (keeping previous): {e}")
 
     def maybe_reload(self):
         self.reload()
 
 
 policy_holder = PolicyHolder(POLICY_FILE)
+machines_holder = MachinesHolder(MACHINES_FILE)
 
 
 # --------------------------------------------------------------- spool (WAL) + sender
@@ -206,11 +247,102 @@ def clock_skew_ms(event):
     return int((now - ts).total_seconds() * 1000)
 
 
+def _prune_old_rotated_logs():
+    if LOG_RETENTION_DAYS <= 0:
+        return
+    cutoff = time.time() - (LOG_RETENTION_DAYS * 86400)
+    try:
+        for fname in os.listdir(CLASSIFIED_DIR):
+            if ".jsonl." not in fname:
+                continue
+            fpath = os.path.join(CLASSIFIED_DIR, fname)
+            try:
+                if os.path.getmtime(fpath) < cutoff:
+                    os.unlink(fpath)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def write_line(filename, obj):
     path = os.path.join(CLASSIFIED_DIR, filename)
+    line = es.canonicalize(obj).decode("utf-8") + "\n"
     with write_lock:
+        try:
+            if LOG_MAX_BYTES > 0 and os.path.exists(path) and os.path.getsize(path) >= LOG_MAX_BYTES:
+                ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+                os.replace(path, f"{path}.{ts}")
+                _prune_old_rotated_logs()
+        except OSError as e:
+            log(f"log rotation warning for {filename}: {e}")
         with open(path, "a", encoding="utf-8") as f:
-            f.write(es.canonicalize(obj).decode("utf-8") + "\n")
+            f.write(line)
+
+
+def _track_machine(machine_id, source_ip):
+    if not machine_id:
+        return
+    machines_holder.maybe_reload()
+    reg_map = mach.index_by_id(machines_holder.registry)
+    reg_entry = reg_map.get(machine_id)
+    now = time.time()
+    with state_lock:
+        rt = machine_runtime.setdefault(machine_id, {
+            "last_seen": 0.0, "last_ip": None, "event_count": 0, "unexpected_ip_count": 0,
+        })
+        rt["last_seen"] = now
+        rt["event_count"] += 1
+        if source_ip:
+            rt["last_ip"] = source_ip
+            if reg_entry and reg_entry.get("expected_ip") and source_ip != reg_entry["expected_ip"]:
+                rt["unexpected_ip_count"] += 1
+
+
+def machines_status_snapshot():
+    machines_holder.maybe_reload()
+    reg_map = mach.index_by_id(machines_holder.registry)
+    now = time.time()
+    registered = []
+    discovered = []
+    with state_lock:
+        rt_copy = {k: dict(v) for k, v in machine_runtime.items()}
+    for mid, m in sorted(reg_map.items()):
+        rt = rt_copy.get(mid, {})
+        last_seen = rt.get("last_seen", 0.0)
+        hb = m.get("heartbeat_timeout_seconds", 0)
+        enabled = m.get("enabled", True)
+        if enabled and hb > 0:
+            ref = last_seen if last_seen > 0 else STARTED_AT
+            silent = (now - ref) > hb
+        else:
+            silent = False
+        registered.append({
+            "id": mid,
+            "description": m.get("description", ""),
+            "expected_ip": m.get("expected_ip", ""),
+            "heartbeat_timeout_seconds": hb,
+            "enabled": enabled,
+            "has_token": bool(m.get("token_sha256")),
+            "last_seen_at": (datetime.fromtimestamp(last_seen, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+                             if last_seen else None),
+            "last_seen_ts": last_seen,
+            "last_ip": rt.get("last_ip"),
+            "event_count": rt.get("event_count", 0),
+            "unexpected_ip_count": rt.get("unexpected_ip_count", 0),
+            "silent": silent,
+        })
+    for mid, rt in sorted(rt_copy.items()):
+        if mid not in reg_map:
+            last_seen = rt.get("last_seen", 0.0)
+            discovered.append({
+                "id": mid,
+                "last_seen_at": (datetime.fromtimestamp(last_seen, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+                                 if last_seen else None),
+                "last_ip": rt.get("last_ip"),
+                "event_count": rt.get("event_count", 0),
+            })
+    return {"registered": registered, "discovered": discovered}
 
 
 def handle_record(record):
@@ -229,6 +361,7 @@ def handle_record(record):
     }
 
     if event is not None:
+        _track_machine(event.get("machine_id") or record.get("hostname"), record.get("source_ip"))
         errors = es.validate_event(event)
         if errors:
             bump("invalid_total")
@@ -236,13 +369,22 @@ def handle_record(record):
             classification, rule_id = "invalid", "schema"
         else:
             platform["clock_skew_ms"] = clock_skew_ms(event)
-            classification, rule_id = pol.classify(
-                policy_holder.policy,
-                {"event": event, "programname": record.get("programname"),
-                 "hostname": record.get("hostname"),
-                 "source_ip": record.get("source_ip"),
-                 "msg": record.get("raw_msg", "")},
-            )
+            cls_input = {
+                "event": event, "programname": record.get("programname"),
+                "hostname": record.get("hostname"),
+                "source_ip": record.get("source_ip"),
+                "msg": record.get("raw_msg", ""),
+            }
+            classification, rule_id = pol.classify(policy_holder.policy, cls_input)
+            with state_lock:
+                recent_records.append({
+                    "input": cls_input,
+                    "classification": classification,
+                    "rule_id": rule_id,
+                    "received_at": received_at,
+                    "machine_id": event.get("machine_id"),
+                    "event_type": event.get("event_type"),
+                })
         platform["classification"] = classification
         platform["matched_rule_id"] = rule_id
         flat = dict(event)
@@ -257,13 +399,23 @@ def handle_record(record):
             spool_enqueue({"event": event, "platform": platform})
     else:
         # non-JSON syslog message: classify on metadata/text only
-        classification, rule_id = pol.classify(
-            policy_holder.policy,
-            {"event": None, "programname": record.get("programname"),
-             "hostname": record.get("hostname"),
-             "source_ip": record.get("source_ip"),
-             "msg": record.get("raw_msg", "")},
-        )
+        _track_machine(record.get("hostname"), record.get("source_ip"))
+        cls_input = {
+            "event": None, "programname": record.get("programname"),
+            "hostname": record.get("hostname"),
+            "source_ip": record.get("source_ip"),
+            "msg": record.get("raw_msg", ""),
+        }
+        classification, rule_id = pol.classify(policy_holder.policy, cls_input)
+        with state_lock:
+            recent_records.append({
+                "input": cls_input,
+                "classification": classification,
+                "rule_id": rule_id,
+                "received_at": received_at,
+                "machine_id": record.get("hostname") or "unknown",
+                "event_type": "(raw syslog)",
+            })
         platform["classification"] = classification
         platform["matched_rule_id"] = rule_id
         raw_payload = es.make_raw_payload(
@@ -467,6 +619,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
+            policy_holder.maybe_reload()
             self._send(200, {
                 "status": "ok",
                 "policy_version": policy_holder.policy.get("version"),
@@ -476,15 +629,81 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif self.path == "/metrics":
             self._metrics()
+        elif self.path == "/machines/status":
+            self._send(200, machines_status_snapshot())
         else:
             self._send(404, {"error": "not found"})
 
+    def _check_push_auth(self, machine_id):
+        provided = self.headers.get("X-Machine-Token") or ""
+        if not provided:
+            return False
+        if PUSH_TOKEN and hmac.compare_digest(provided, PUSH_TOKEN):
+            return True
+        machines_holder.maybe_reload()
+        return mach.verify_machine_token(machines_holder.registry, machine_id, provided)
+
+    def _check_internal_auth(self):
+        provided = self.headers.get("X-Ingest-Token") or ""
+        return bool(AUDIT_TOKEN) and hmac.compare_digest(provided, AUDIT_TOKEN)
+
     def do_POST(self):
+        if self.path == "/policy/dry-run":
+            if not self._check_internal_auth():
+                self._send(401, {"error": "missing or invalid X-Ingest-Token"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._send(400, {"error": "invalid Content-Length"})
+                return
+            if length <= 0 or length > 256 * 1024:
+                self._send(400, {"error": "invalid body"})
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._send(400, {"error": "invalid JSON"})
+                return
+            candidate = body.get("policy") if isinstance(body, dict) else None
+            errors = pol.validate_policy(candidate)
+            if errors:
+                self._send(400, {"error": "invalid policy", "details": errors})
+                return
+            pol.compile_policy(candidate)
+            with state_lock:
+                snapshot = list(recent_records)
+            by_class = {"safety": 0, "operational": 0}
+            changed = 0
+            samples = []
+            for item in snapshot:
+                new_cls, new_rid = pol.classify(candidate, item["input"])
+                by_class[new_cls] = by_class.get(new_cls, 0) + 1
+                is_changed = (new_cls != item["classification"] or new_rid != item["rule_id"])
+                if is_changed:
+                    changed += 1
+                samples.append({
+                    "received_at": item["received_at"],
+                    "machine_id": item["machine_id"],
+                    "event_type": item["event_type"],
+                    "old_classification": item["classification"],
+                    "old_rule_id": item["rule_id"],
+                    "new_classification": new_cls,
+                    "new_rule_id": new_rid,
+                    "changed": is_changed,
+                })
+            self._send(200, {
+                "total": len(snapshot),
+                "changed": changed,
+                "by_class": by_class,
+                "samples": samples[-50:],
+            })
+            return
         if self.path != "/events":
             self._send(404, {"error": "not found"})
             return
         provided = self.headers.get("X-Machine-Token") or ""
-        if not PUSH_TOKEN or not hmac.compare_digest(provided, PUSH_TOKEN):
+        if not provided:
             self._send(401, {"error": "missing or invalid X-Machine-Token"})
             return
         try:
@@ -502,6 +721,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not isinstance(event, dict):
             self._send(400, {"error": "event must be a JSON object"})
+            return
+        if not self._check_push_auth(event.get("machine_id")):
+            self._send(401, {"error": "missing or invalid X-Machine-Token"})
             return
         handle_record({
             "event": event,
@@ -545,7 +767,19 @@ class Handler(BaseHTTPRequestHandler):
                 "# TYPE mlp_spool_depth gauge",
                 f"mlp_spool_depth {spool_depth()}",
             ]
-            body = "\n".join(lines) + "\n"
+        mstat = machines_status_snapshot()
+        lines += [
+            "# HELP mlp_machine_silent Whether a registered machine exceeded its heartbeat timeout (1=silent).",
+            "# TYPE mlp_machine_silent gauge",
+        ]
+        for m in mstat["registered"]:
+            mid = m["id"].replace('"', "")
+            lines.append(f'mlp_machine_silent{{machine_id="{mid}"}} {1 if m["silent"] else 0}')
+            if m["last_seen_ts"]:
+                lines.append(f'mlp_machine_last_seen_timestamp_seconds{{machine_id="{mid}"}} {m["last_seen_ts"]:.0f}')
+            if m["unexpected_ip_count"]:
+                lines.append(f'mlp_machine_unexpected_ip_total{{machine_id="{mid}"}} {m["unexpected_ip_count"]}')
+        body = "\n".join(lines) + "\n"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; version=0.0.4")
         self.send_header("Content-Length", str(len(body.encode())))

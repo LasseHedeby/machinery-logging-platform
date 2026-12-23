@@ -12,6 +12,8 @@ sys.path.insert(0, SERVICES)
 sys.path.insert(0, os.path.join(SERVICES, "console"))
 
 import store as console_store  # noqa: E402
+from common import event_schema as es  # noqa: E402
+from common import machines as mach  # noqa: E402
 
 
 class TestConsoleStoreAndCsrf(unittest.TestCase):
@@ -45,6 +47,91 @@ class TestConsoleStoreAndCsrf(unittest.TestCase):
         sess = self.store.create_session("bob", "viewer")
         self.store.set_role("bob", "auditor")
         self.assertEqual(self.store.read_session(sess)["r"], "auditor")
+
+    def test_logout_and_password_change_revoke_old_sessions(self):
+        sess = self.store.create_session("bob", "viewer")
+        self.assertIsNotNone(self.store.read_session(sess))
+        self.store.revoke_sessions("bob")
+        self.assertIsNone(self.store.read_session(sess))
+        sess2 = self.store.create_session("bob", "viewer")
+        self.assertIsNotNone(self.store.read_session(sess2))
+        self.store.set_password("bob", "NewStrongPassword999!")
+        self.assertIsNone(self.store.read_session(sess2))
+        self.assertIsNone(self.store.authenticate("bob", "LongPassword456!"))
+        self.assertIsNotNone(self.store.authenticate("bob", "NewStrongPassword999!"))
+
+    def test_grafana_alert_webhook_firing_and_resolved(self):
+        firing = json.dumps({"alerts": [
+            {"status": "firing", "labels": {"alertname": "mlp-chain-invalid", "severity": "critical"},
+             "annotations": {"summary": "chain failed"}}
+        ]})
+        self.assertEqual(self.store.record_grafana_webhook(firing), 1)
+        self.assertEqual(len(self.store.active_alerts()), 1)
+        resolved = json.dumps({"alerts": [
+            {"status": "resolved", "labels": {"alertname": "mlp-chain-invalid", "severity": "critical"},
+             "annotations": {"summary": "chain ok"}}
+        ]})
+        self.store.record_grafana_webhook(resolved)
+        self.assertEqual(len(self.store.active_alerts()), 0)
+        self.assertEqual(len(self.store.recent_alerts()), 2)
+
+
+class TestMachineRegistryAndCollectors(unittest.TestCase):
+    def test_machine_registry_per_machine_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "machines.yaml")
+            tok = mach.generate_token()
+            reg = {
+                "version": "1.0",
+                "machines": [
+                    {"id": "press-02", "description": "Hydraulic press",
+                     "expected_ip": "192.168.10.22", "heartbeat_timeout_seconds": 120,
+                     "token_sha256": mach.hash_token(tok), "enabled": True},
+                    {"id": "press-off", "description": "Disabled",
+                     "heartbeat_timeout_seconds": 0,
+                     "token_sha256": mach.hash_token(tok), "enabled": False},
+                ],
+            }
+            mach.save_registry(path, reg)
+            loaded = mach.load_registry(path)
+            self.assertTrue(mach.verify_machine_token(loaded, "press-02", tok))
+            self.assertFalse(mach.verify_machine_token(loaded, "press-01", tok))
+            self.assertFalse(mach.verify_machine_token(loaded, "press-02", "wrong"))
+            self.assertFalse(mach.verify_machine_token(loaded, "press-off", tok))
+
+    def test_opcua_collector_mapping_and_spool(self):
+        spec = importlib.util.spec_from_file_location(
+            "mlp_opcua_collector", os.path.join(SERVICES, "opcua-collector", "collector.py")
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ev = mod.map_data_change(
+            "plc-01",
+            {"node_id": "ns=2;s=Safety.Mode", "event_type": "intervention.mode_change", "component": "safety-plc"},
+            "AUTO", "MAINTENANCE",
+        )
+        self.assertEqual(es.validate_event(ev), [])
+        self.assertEqual(ev["software"]["component"], "safety-plc")
+        with tempfile.TemporaryDirectory() as tmp:
+            fw = mod.SpoolForwarder(tmp, "http://127.0.0.1:1/events", "tok")
+            fw.enqueue(ev)
+            fw2 = mod.SpoolForwarder(tmp, "http://127.0.0.1:1/events", "tok")
+            self.assertEqual(len(fw2.items), 1)
+
+    def test_edge_agent_spool_persistence(self):
+        spec = importlib.util.spec_from_file_location(
+            "mlp_edge_agent", os.path.join(SERVICES, "edge-agent", "agent.py")
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = mod.EdgeSpool(tmp)
+            sp.enqueue({"event_id": "abc", "machine_id": "press-09"})
+            self.assertEqual(sp.depth(), 1)
+            sp2 = mod.EdgeSpool(tmp)
+            self.assertEqual(sp2.depth(), 1)
+            sp2.ack(sp2.peek()["id"])
+            self.assertEqual(sp2.depth(), 0)
 
 
 class TestEventRouterParsingAndFailClosedAuth(unittest.TestCase):

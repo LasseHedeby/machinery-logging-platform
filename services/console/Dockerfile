@@ -19,9 +19,17 @@ FROM docker:cli AS docker-cli
 
 FROM base
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+ARG TARGETARCH=amd64
 ARG COMPOSE_VERSION=v2.40.0
-ADD https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-x86_64 /usr/local/libexec/docker/cli-plugins/docker-compose
-RUN chmod +x /usr/local/libexec/docker/cli-plugins/docker-compose
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) ARCH="x86_64" ;; \
+      arm64) ARCH="aarch64" ;; \
+      *) echo "unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /usr/local/libexec/docker/cli-plugins; \
+    python3 -c "import urllib.request; urllib.request.urlretrieve('https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-' + '${ARCH}', '/usr/local/libexec/docker/cli-plugins/docker-compose')"; \
+    chmod +x /usr/local/libexec/docker/cli-plugins/docker-compose
 
 EXPOSE 8080
 CMD ["python", "/app/app.py"]

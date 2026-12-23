@@ -1,0 +1,22 @@
+# Optional RFC 5425 TLS syslog listener (:6514) with optional mTLS client certs.
+# To enable:
+#   1. Place ca.pem, server-cert.pem, server-key.pem in deploy/data/rsyslog-certs/
+#   2. Copy this file to deploy/rsyslog/tls.conf
+#   3. Mount ./rsyslog/tls.conf:/etc/rsyslog.d/tls.conf:ro and
+#      ./data/rsyslog-certs:/etc/rsyslog/certs:ro on the rsyslog service, and
+#      publish "6514:6514/tcp" in docker-compose.yml.
+
+global(
+    DefaultNetstreamDriver="gtls"
+    DefaultNetstreamDriverCAFile="/etc/rsyslog/certs/ca.pem"
+    DefaultNetstreamDriverCertFile="/etc/rsyslog/certs/server-cert.pem"
+    DefaultNetstreamDriverKeyFile="/etc/rsyslog/certs/server-key.pem"
+)
+
+module(
+    load="imtcp"
+    StreamDriver.Name="gtls"
+    StreamDriver.Mode="1"
+    StreamDriver.AuthMode="x509/certvalid"
+)
+input(type="imtcp" port="6514" address="0.0.0.0")

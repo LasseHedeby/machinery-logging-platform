@@ -2,6 +2,8 @@
 # Backup MLP: stops the stack, tars data + config + secrets, restarts.
 # Usage: sudo ./backup.sh
 # Env:   BACKUP_DIR=/var/lib/machinery-logging/backups  RETAIN=8
+#        BACKUP_AGE_RECIPIENT=<age1...>   (encrypt with age if installed)
+#        BACKUP_PASSPHRASE=<secret>       (or encrypt with openssl AES-256-CBC PBKDF2)
 set -euo pipefail
 umask 077
 
@@ -50,9 +52,22 @@ echo "Restarting stack..."
 restart
 trap - EXIT
 
-# retain only the newest $RETAIN backups
-ls -1t "$BACKUP_DIR"/mlp-backup-*.tar.gz 2>/dev/null | tail -n +$((RETAIN + 1)) | xargs -r rm -f
+FINAL_OUT="$OUT"
+if [[ -n "${BACKUP_AGE_RECIPIENT:-}" ]] && command -v age >/dev/null 2>&1; then
+  age -r "$BACKUP_AGE_RECIPIENT" -o "${OUT}.age" "$OUT"
+  rm -f "$OUT"
+  chmod 600 "${OUT}.age"
+  FINAL_OUT="${OUT}.age"
+elif [[ -n "${BACKUP_PASSPHRASE:-}" ]]; then
+  openssl enc -aes-256-cbc -pbkdf2 -salt -in "$OUT" -out "${OUT}.enc" -pass env:BACKUP_PASSPHRASE
+  rm -f "$OUT"
+  chmod 600 "${OUT}.enc"
+  FINAL_OUT="${OUT}.enc"
+fi
 
-echo "Backup complete: $OUT"
+# retain only the newest $RETAIN backups
+ls -1t "$BACKUP_DIR"/mlp-backup-*.tar.gz* 2>/dev/null | tail -n +$((RETAIN + 1)) | xargs -r rm -f
+
+echo "Backup complete: $FINAL_OUT"
 echo "Retained $RETAIN most recent backups in $BACKUP_DIR"
 echo "NOTE: the archive contains the audit private key (deploy/data/audit-keys) — store it securely."

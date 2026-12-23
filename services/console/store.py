@@ -1,4 +1,4 @@
-"""Console user store: SQLite users, PBKDF2 password hashing, signed sessions."""
+"""Console user & alerts store: SQLite users, PBKDF2 hashing, revocable sessions, alerts."""
 import base64
 import hashlib
 import hmac
@@ -12,6 +12,11 @@ ROLES = ("admin", "operator", "auditor", "viewer")
 PBKDF2_ITERATIONS = 600_000
 SESSION_TTL_SECONDS = 8 * 3600
 COOKIE_NAME = "mlp_session"
+
+# Precomputed dummy salt/hash so failed logins for unknown/disabled users spend
+# the same PBKDF2 CPU time as real users (prevents username timing enumeration).
+_DUMMY_SALT = "00112233445566778899aabbccddeeff"
+_DUMMY_HASH = "0" * 64
 
 
 def hash_password(password: str, salt: bytes = None) -> tuple:
@@ -50,7 +55,22 @@ class UserStore:
                     role TEXT NOT NULL DEFAULT 'viewer',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     synced_role TEXT,
+                    session_version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
+                )""")
+            # Safe schema migration for existing DBs lacking session_version
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+            if "session_version" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    received_at TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    alertname TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    raw_json TEXT NOT NULL
                 )""")
 
     # ------------------------------------------------------------- users
@@ -60,8 +80,8 @@ class UserStore:
         salt_hex, digest_hex = hash_password(password)
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO users (username, salt, pw_hash, role, enabled, created_at) "
-                "VALUES (?,?,?,?,1,?)",
+                "INSERT INTO users (username, salt, pw_hash, role, enabled, session_version, created_at) "
+                "VALUES (?,?,?,?,1,1,?)",
                 (username, salt_hex, digest_hex, role, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
             )
 
@@ -78,14 +98,34 @@ class UserStore:
     def authenticate(self, username, password):
         user = self.get_user(username)
         if not user or not user["enabled"]:
+            # Equalize response time to prevent username enumeration
+            verify_password(password, _DUMMY_SALT, _DUMMY_HASH)
             return None
         if not verify_password(password, user["salt"], user["pw_hash"]):
             return None
         return user
 
+    def set_password(self, username, new_password):
+        salt_hex, digest_hex = hash_password(new_password)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET salt=?, pw_hash=?, session_version=session_version+1 WHERE username=?",
+                (salt_hex, digest_hex, username),
+            )
+
+    def revoke_sessions(self, username):
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET session_version=session_version+1 WHERE username=?",
+                (username,),
+            )
+
     def set_enabled(self, username, enabled):
         with self._connect() as conn:
-            conn.execute("UPDATE users SET enabled=? WHERE username=?", (1 if enabled else 0, username))
+            conn.execute(
+                "UPDATE users SET enabled=?, session_version=session_version+1 WHERE username=?",
+                (1 if enabled else 0, username),
+            )
 
     def set_role(self, username, role):
         if role not in ROLES:
@@ -106,8 +146,10 @@ class UserStore:
         return hmac.new(self.secret, payload_b64.encode(), hashlib.sha256).hexdigest()
 
     def create_session(self, username, role) -> str:
+        user = self.get_user(username)
+        version = user["session_version"] if user else 1
         payload = base64.urlsafe_b64encode(json.dumps({
-            "u": username, "r": role, "exp": int(time.time()) + SESSION_TTL_SECONDS,
+            "u": username, "r": role, "v": version, "exp": int(time.time()) + SESSION_TTL_SECONDS,
         }).encode()).decode()
         return f"{payload}.{self._sign(payload)}"
 
@@ -127,6 +169,8 @@ class UserStore:
         user = self.get_user(data.get("u", ""))
         if not user or not user["enabled"]:
             return None
+        if data.get("v") != user["session_version"]:
+            return None
         # role from DB wins (role changes apply without re-login)
         return {"u": user["username"], "r": user["role"]}
 
@@ -141,3 +185,57 @@ class UserStore:
             return False
         expected = self.csrf_token(session_cookie)
         return hmac.compare_digest(expected, token)
+
+    # ------------------------------------------------------------ alerts
+    def record_grafana_webhook(self, raw_body: str) -> int:
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            payload = json.loads(raw_body)
+        except json.JSONDecodeError:
+            payload = {}
+        items = payload.get("alerts") if isinstance(payload, dict) else None
+        if not isinstance(items, list) or not items:
+            items = [{
+                "status": payload.get("status", "firing") if isinstance(payload, dict) else "firing",
+                "labels": {"alertname": payload.get("title", "alert") if isinstance(payload, dict) else "alert"},
+                "annotations": {"summary": raw_body[:300]},
+            }]
+        count = 0
+        with self._connect() as conn:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                labels = item.get("labels") or {}
+                ann = item.get("annotations") or {}
+                status = str(item.get("status") or payload.get("status") or "firing")
+                name = str(labels.get("alertname") or labels.get("rulename") or "unnamed")
+                sev = str(labels.get("severity") or "warning")
+                summary = str(ann.get("summary") or ann.get("description") or "")
+                conn.execute(
+                    "INSERT INTO alerts (received_at, status, alertname, severity, summary, raw_json) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (now, status, name, sev, summary[:500], json.dumps(item)[:2000]),
+                )
+                count += 1
+        return count
+
+    def recent_alerts(self, limit: int = 25) -> list:
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id, received_at, status, alertname, severity, summary "
+                "FROM alerts ORDER BY id DESC LIMIT ?", (limit,)
+            )]
+
+    def active_alerts(self) -> list:
+        """Return latest state per alertname where the most recent event is 'firing'."""
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT a.id, a.received_at, a.status, a.alertname, a.severity, a.summary
+                FROM alerts a
+                INNER JOIN (
+                    SELECT alertname, MAX(id) AS max_id FROM alerts GROUP BY alertname
+                ) latest ON a.id = latest.max_id
+                WHERE a.status = 'firing'
+                ORDER BY a.id DESC
+            """).fetchall()
+            return [dict(r) for r in rows]

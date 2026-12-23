@@ -81,6 +81,11 @@ mkdir -p data/logs/incoming data/logs/classified data/logs/spool data/logs/rsysl
 chmod 700 data/audit-keys
 chmod 750 "$INSTALL_DIR/config"
 chmod 640 "$INSTALL_DIR/config/policy.yaml"
+[[ -f "$INSTALL_DIR/config/machines.yaml" ]] && chmod 640 "$INSTALL_DIR/config/machines.yaml"
+if [[ -f "$INSTALL_DIR/deploy/logrotate/mlp-logs" && -d /etc/logrotate.d ]]; then
+  sed "s|/opt/machinery-logging|$INSTALL_DIR|g" "$INSTALL_DIR/deploy/logrotate/mlp-logs" > /etc/logrotate.d/mlp-logs
+  chmod 644 /etc/logrotate.d/mlp-logs
+fi
 # Container images run as non-root users; bind-mounted host dirs must be
 # owned by the matching UID or the containers cannot write (crash-loop).
 #   loki       -> uid 10001 (grafana/loki image)
