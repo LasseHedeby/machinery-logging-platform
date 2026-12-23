@@ -16,10 +16,12 @@ Processing per message:
 
 HTTP :8091 -> GET /health, GET /metrics, POST /events
 """
+import hmac
 import json
 import os
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -134,7 +136,18 @@ def spool_ack(item_id):
         with open(tmp, "w", encoding="utf-8") as f:
             for it in spool:
                 f.write(json.dumps(it) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, SPOOL_FILE)
+
+
+def spool_deadletter(item, reason):
+    dl_path = os.path.join(SPOOL_DIR, "deadletter.jsonl")
+    with spool_lock:
+        with open(dl_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"failed_at": es.utc_now_iso(), "reason": reason, "item": item}) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
 
 
 def spool_depth():
@@ -162,6 +175,16 @@ def sender_loop():
                 post_to_chain(item["body"])
                 spool_ack(item["id"])
                 bump("chain_posts_total")
+            except urllib.error.HTTPError as e:
+                bump("chain_post_failures_total")
+                if e.code in (400, 422):
+                    log(f"chain post permanently rejected ({e.code}); quarantining to deadletter.jsonl")
+                    spool_deadletter(item, f"HTTP {e.code}")
+                    spool_ack(item["id"])
+                else:
+                    log(f"chain post failed ({e.code}, will retry): {e}")
+                    time.sleep(2)
+                    break  # retry from the top after backoff
             except Exception as e:
                 bump("chain_post_failures_total")
                 log(f"chain post failed (will retry): {e}")
@@ -251,6 +274,7 @@ def handle_record(record):
             syslog_severity=record.get("syslog_severity"),
             timereported=record.get("timereported"),
             received_at=received_at,
+            occurrence_id=record.get("occurrence_id"),
         )
         flat = dict(raw_payload)
         flat.update(platform)
@@ -270,11 +294,28 @@ OFFSET_FILE = os.path.join(SPOOL_DIR, "syslog.offset")
 
 
 def parse_syslog_line(line):
-    """rsyslog writes: timereported\thostname\tsource_ip\tprogramname\tseverity\tmsg"""
-    parts = line.rstrip("\n").split("\t", 5)
-    if len(parts) < 6:
+    """Parse an rsyslog line: JSON object (preferred) or legacy tab-separated."""
+    stripped = line.rstrip("\r\n")
+    if not stripped:
         return None
-    timereported, hostname, source_ip, programname, severity, msg = parts
+    timereported = hostname = source_ip = programname = severity = msg = None
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict) and "msg" in obj and "timereported" in obj:
+                timereported = obj.get("timereported")
+                hostname = obj.get("hostname")
+                source_ip = obj.get("source_ip")
+                programname = obj.get("programname")
+                severity = str(obj.get("syslog_severity")) if obj.get("syslog_severity") is not None else None
+                msg = obj.get("msg") or ""
+        except json.JSONDecodeError:
+            pass
+    if msg is None:
+        parts = stripped.split("\t", 5)
+        if len(parts) < 6:
+            return None
+        timereported, hostname, source_ip, programname, severity, msg = parts
     event = None
     try:
         candidate = json.loads(msg)
@@ -294,36 +335,62 @@ def parse_syslog_line(line):
     }
 
 
+def _read_offset():
+    if not os.path.exists(OFFSET_FILE):
+        return None, 0
+    try:
+        raw = open(OFFSET_FILE, encoding="utf-8").read().strip()
+        if not raw:
+            return None, 0
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            return data.get("inode"), int(data.get("offset", 0))
+        return None, int(raw)
+    except (ValueError, OSError, json.JSONDecodeError):
+        return None, 0
+
+
+def _write_offset(inode, offset):
+    tmp = OFFSET_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as off:
+        off.write(json.dumps({"inode": inode, "offset": offset}))
+        off.flush()
+        os.fsync(off.fileno())
+    os.replace(tmp, OFFSET_FILE)
+
+
 def syslog_tailer_loop():
-    offset = 0
-    if os.path.exists(OFFSET_FILE):
-        try:
-            offset = int(open(OFFSET_FILE).read().strip() or 0)
-        except ValueError:
-            offset = 0
+    inode, offset = _read_offset()
     while True:
         try:
             if not os.path.exists(SYSLOG_FILE):
                 time.sleep(1)
                 continue
-            size = os.path.getsize(SYSLOG_FILE)
-            if size < offset:  # rotated/truncated
+            st = os.stat(SYSLOG_FILE)
+            if (inode is not None and st.st_ino != inode) or st.st_size < offset:
                 offset = 0
-            if size == offset:
+            inode = st.st_ino
+            if st.st_size == offset:
                 time.sleep(1)
                 continue
-            with open(SYSLOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+            with open(SYSLOG_FILE, "rb") as f:
                 f.seek(offset)
                 while True:
-                    line = f.readline()
-                    if not line:
-                        offset = f.tell()
+                    line_start = f.tell()
+                    raw_line = f.readline()
+                    if not raw_line:
+                        offset = line_start
                         break
-                    rec = parse_syslog_line(line)
+                    if not raw_line.endswith(b"\n"):
+                        # incomplete line still being written by rsyslog; retry next poll
+                        offset = line_start
+                        break
+                    offset = f.tell()
+                    rec = parse_syslog_line(raw_line.decode("utf-8", errors="replace"))
                     if rec:
+                        rec["occurrence_id"] = f"{inode}:{line_start}"
                         handle_record(rec)
-                with open(OFFSET_FILE, "w") as off:
-                    off.write(str(offset))
+                _write_offset(inode, offset)
         except Exception as e:
             log(f"syslog tailer error: {e}")
             time.sleep(2)
@@ -408,7 +475,7 @@ class Handler(BaseHTTPRequestHandler):
                 "audit_url": AUDIT_URL,
             })
         elif self.path == "/metrics":
-            self._send(200, self._metrics())
+            self._metrics()
         else:
             self._send(404, {"error": "not found"})
 
@@ -416,10 +483,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/events":
             self._send(404, {"error": "not found"})
             return
-        if PUSH_TOKEN and self.headers.get("X-Machine-Token") != PUSH_TOKEN:
+        provided = self.headers.get("X-Machine-Token") or ""
+        if not PUSH_TOKEN or not hmac.compare_digest(provided, PUSH_TOKEN):
             self._send(401, {"error": "missing or invalid X-Machine-Token"})
             return
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._send(400, {"error": "invalid Content-Length"})
+            return
         if length <= 0 or length > 1024 * 1024:
             self._send(400, {"error": "invalid body"})
             return

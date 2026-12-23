@@ -11,6 +11,7 @@ Endpoints:
   GET  /export/interventions        CSV/JSON read-out (?format=&machine_id=&from=&to=)
   GET  /metrics                     Prometheus metrics
 """
+import hmac
 import json
 import os
 import threading
@@ -92,7 +93,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _json_body(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None
         if length <= 0 or length > MAX_BODY:
             return None
         try:
@@ -101,7 +105,8 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     def _authorized(self):
-        return bool(TOKEN) and self.headers.get("X-Ingest-Token") == TOKEN
+        provided = self.headers.get("X-Ingest-Token") or ""
+        return bool(TOKEN) and hmac.compare_digest(provided, TOKEN)
 
     def log_message(self, fmt, *args):  # quieter logging
         pass
@@ -115,21 +120,24 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/health":
                 with state_lock:
                     cached = state["verify"]
+                st = store.stats()
                 self._send(200, {
                     "status": "ok",
-                    "records": len(store.records),
-                    "anchors": len(store.anchors),
-                    "key_id": store.key_id,
+                    "records": st["records"],
+                    "anchors": st["anchors"],
+                    "key_id": st["key_id"],
                     "chain_valid": (cached or {}).get("valid"),
-                    "last_anchor": store.anchors[-1] if store.anchors else None,
+                    "last_anchor": st["last_anchor"],
                 })
             elif path == "/anchor/latest":
-                if store.anchors:
-                    self._send(200, store.anchors[-1])
+                ancs = store.anchors_snapshot()
+                if ancs:
+                    self._send(200, ancs[-1])
                 else:
                     self._send(404, {"error": "no anchors yet"})
             elif path == "/anchors":
-                self._send(200, {"anchors": store.anchors, "count": len(store.anchors)})
+                ancs = store.anchors_snapshot()
+                self._send(200, {"anchors": ancs, "count": len(ancs)})
             elif path == "/pubkey":
                 pem = store.public_key_pem()
                 if pem:
@@ -159,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, {"error": "not found"})
         except Exception as e:
             log(f"GET {path} error: {e}")
-            self._send(500, {"error": str(e)})
+            self._send(500, {"error": "internal server error"})
 
     # ----------------------------------------------------------------- POST
     def do_POST(self):
@@ -217,10 +225,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, {"error": "not found"})
         except Exception as e:
             log(f"POST {path} error: {e}")
-            self._send(500, {"error": str(e)})
+            self._send(500, {"error": "internal server error"})
 
     # -------------------------------------------------------------- metrics
     def _metrics(self):
+        st = store.stats()
         with state_lock:
             cached = state["verify"] or {}
             lines = [
@@ -229,10 +238,10 @@ class Handler(BaseHTTPRequestHandler):
                 f"audit_chain_valid {1 if cached.get('valid') else 0}",
                 "# HELP audit_records_total Number of records in the chain.",
                 "# TYPE audit_records_total gauge",
-                f"audit_records_total {len(store.records)}",
+                f"audit_records_total {st['records']}",
                 "# HELP audit_anchors_total Number of signed anchors.",
                 "# TYPE audit_anchors_total gauge",
-                f"audit_anchors_total {len(store.anchors)}",
+                f"audit_anchors_total {st['anchors']}",
                 "# HELP audit_ingest_total Ingest requests processed.",
                 "# TYPE audit_ingest_total counter",
                 f"audit_ingest_total {state['ingest_total']}",
@@ -246,8 +255,9 @@ class Handler(BaseHTTPRequestHandler):
                 "# TYPE audit_anchors_created_total counter",
                 f"audit_anchors_created_total {state['anchors_created_total']}",
             ]
-            if store.anchors:
-                ts = es.parse_timestamp(store.anchors[-1].get("created_at"))
+            last_anchor = st["last_anchor"]
+            if last_anchor:
+                ts = es.parse_timestamp(last_anchor.get("created_at"))
                 if ts:
                     lines += [
                         "# HELP audit_last_anchor_timestamp_seconds Unix time of the latest anchor.",

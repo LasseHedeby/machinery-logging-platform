@@ -135,6 +135,14 @@ rules = [r for g in alerting.get("groups", []) for r in g.get("rules", [])]
 check(len(rules) >= 5, f"alerting provisioning defines {len(rules)} rules (>=5)")
 check(any("console-webhook" in json.dumps(cp) for cp in alerting.get("contactPoints", [])),
       "alerting contact point points at the console webhook")
+bad_alerts = []
+for r in rules:
+    exprs = [d.get("model", {}).get("expr", "") for d in r.get("data", []) if d.get("refId") == "A"]
+    conds = [c.get("evaluator", {}) for d in r.get("data", []) if d.get("refId") == "C"
+             for c in d.get("model", {}).get("conditions", [])]
+    if any("== 0" in e for e in exprs) and any(c.get("type") == "gt" and c.get("params") == [0] for c in conds):
+        bad_alerts.append(r.get("uid"))
+check(not bad_alerts, f"no alerting rule pairs '== 0' with 'gt 0' evaluator (broken: {bad_alerts})")
 
 # policy
 from common import policy as pol
@@ -166,6 +174,10 @@ check(alloy.count("{") == alloy.count("}"), "alloy config braces balanced")
 
 caddy = open(os.path.join(DEPLOY, "Caddyfile"), encoding="utf-8").read()
 check(caddy.count("forward_auth") >= 3, "Caddyfile uses forward_auth on grafana/audit/portainer routes")
+check("scope=portainer" in caddy and "scope=audit" in caddy and "scope=grafana" in caddy,
+      "Caddyfile passes explicit scope query params to forward_auth")
+check("/metrics" in caddy and "/api/alerts" in caddy and "/auth/verify" in caddy,
+      "Caddyfile blocks internal console endpoints from public access")
 check(":9443" in caddy, "Caddyfile exposes Portainer on :9443")
 check("/api/push" in caddy, "Caddyfile routes the machine push endpoint")
 check(caddy.count("{") == caddy.count("}"), "Caddyfile braces balanced")

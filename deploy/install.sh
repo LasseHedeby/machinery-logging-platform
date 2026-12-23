@@ -62,7 +62,7 @@ echo "== 5/9 generate .env with secrets =="
 if [[ ! -f .env ]]; then
   cp .env.example .env
   gen() { openssl rand -hex 32; }
-  gen_pw() { openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 20; }
+  gen_pw() { openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | cut -c1-20; }
   sed -i "s|^CONSOLE_ADMIN_PASSWORD=.*|CONSOLE_ADMIN_PASSWORD=$(gen_pw)|" .env
   sed -i "s|^CONSOLE_SECRET_KEY=.*|CONSOLE_SECRET_KEY=$(gen)|" .env
   sed -i "s|^GRAFANA_ADMIN_PASSWORD=.*|GRAFANA_ADMIN_PASSWORD=$(gen)|" .env
@@ -75,11 +75,12 @@ else
 fi
 
 echo "== 6/9 data directories =="
-mkdir -p data/logs/incoming data/logs/classified data/logs/spool \
+mkdir -p data/logs/incoming data/logs/classified data/logs/spool data/logs/rsyslog-queue \
          data/loki data/grafana data/prometheus data/audit data/audit-keys \
          data/console data/portainer data/mosquitto data/caddy-data data/caddy-config
 chmod 700 data/audit-keys
-chmod -R a+rwX "$INSTALL_DIR/config" 2>/dev/null || true
+chmod 750 "$INSTALL_DIR/config"
+chmod 640 "$INSTALL_DIR/config/policy.yaml"
 # Container images run as non-root users; bind-mounted host dirs must be
 # owned by the matching UID or the containers cannot write (crash-loop).
 #   loki       -> uid 10001 (grafana/loki image)
@@ -121,6 +122,26 @@ if [[ "$ENABLE_UFW" == "true" ]]; then
   if [[ -n "$MACHINE_NETWORK" ]]; then
     ufw allow from "$MACHINE_NETWORK" to any port 514 proto udp comment 'MLP machine syslog'
     ufw allow from "$MACHINE_NETWORK" to any port 514 proto tcp comment 'MLP machine syslog'
+    # Docker publishes ports via iptables DNAT/FORWARD, bypassing UFW INPUT rules.
+    # Enforce MACHINE_NETWORK on DOCKER-USER via /etc/ufw/after.rules so syslog :514
+    # is genuinely restricted even for Docker-forwarded traffic.
+    AFTER_RULES="/etc/ufw/after.rules"
+    sed -i '/# BEGIN MLP DOCKER-USER/,/# END MLP DOCKER-USER/d' "$AFTER_RULES"
+    cat >> "$AFTER_RULES" <<EOF
+# BEGIN MLP DOCKER-USER
+*filter
+:DOCKER-USER - [0:0]
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -s 127.0.0.0/8 -j RETURN
+-A DOCKER-USER -s 172.16.0.0/12 -j RETURN
+-A DOCKER-USER -s ${MACHINE_NETWORK} -p udp --dport 514 -j RETURN
+-A DOCKER-USER -s ${MACHINE_NETWORK} -p tcp --dport 514 -j RETURN
+-A DOCKER-USER -p udp --dport 514 -j DROP
+-A DOCKER-USER -p tcp --dport 514 -j DROP
+-A DOCKER-USER -j RETURN
+COMMIT
+# END MLP DOCKER-USER
+EOF
   else
     echo "NOTE: MACHINE_NETWORK not set — allowing syslog :514 from anywhere."
     echo "      Re-run with MACHINE_NETWORK=<cidr> to restrict, or: ufw delete allow 514/udp && ufw delete allow 514/tcp"
@@ -128,6 +149,7 @@ if [[ "$ENABLE_UFW" == "true" ]]; then
     ufw allow 514/tcp comment 'MLP machine syslog'
   fi
   ufw --force enable
+  ufw reload || true
 else
   echo "ENABLE_UFW=false — skipping firewall configuration"
 fi

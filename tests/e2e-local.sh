@@ -96,31 +96,41 @@ CODE=$(curl -sk -o /dev/null -w "%{http_code}" -X POST "$R/events" \
 [[ "$CODE" == "401" ]] && ok "push endpoint rejects bad token (401)" || bad "bad token returned $CODE"
 
 # ---------------------------------------------------------------- 2. syslog file path
+# Mix legacy tab-separated lines and new rsyslog JSON-wrapped lines (incl. repeated E-STOP)
 printf '%s\t%s\t%s\t%s\t%s\t%s\n' "2026-12-22T21:00:00Z" "press-01" "192.168.10.50" "safetyplc" "2" \
   "$(cat "$T/syslog_safety.json")" >> "$T/logs/incoming/syslog.log"
 printf '%s\t%s\t%s\t%s\t%s\t%s\n' "2026-12-22T21:00:01Z" "press-01" "192.168.10.51" "machine-sim" "6" \
   "$(cat "$T/syslog_op.json")" >> "$T/logs/incoming/syslog.log"
 printf '%s\t%s\t%s\t%s\t%s\t%s\n' "2026-12-22T21:00:02Z" "press-01" "192.168.10.50" "safetyplc" "2" \
   "E-STOP pressed (legacy text)" >> "$T/logs/incoming/syslog.log"
+printf '{"timereported":"2026-12-22T22:00:02Z","hostname":"press-01","source_ip":"192.168.10.50","programname":"safetyplc","syslog_severity":"2","msg":"E-STOP pressed (legacy text)"}\n' \
+  >> "$T/logs/incoming/syslog.log"
 sleep 4
 
 # ---------------------------------------------------------------- 3. classification output
 SAFETY_LINES=$(wc -l < "$T/logs/classified/safety.jsonl")
 OP_LINES=$(wc -l < "$T/logs/classified/operational.jsonl")
-[[ "$SAFETY_LINES" -eq 3 ]] && ok "safety.jsonl has 3 events (push intervention, syslog safety, raw legacy)" \
-  || bad "safety.jsonl has $SAFETY_LINES lines (expected 3)"
+[[ "$SAFETY_LINES" -eq 4 ]] && ok "safety.jsonl has 4 events (push, syslog safety, 2x repeated legacy)" \
+  || bad "safety.jsonl has $SAFETY_LINES lines (expected 4)"
 [[ "$OP_LINES" -eq 1 ]] && ok "operational.jsonl has 1 event" || bad "operational.jsonl has $OP_LINES lines"
 grep -q '"matched_rule_id":"R1"' "$T/logs/classified/safety.jsonl" && ok "intervention classified via R1" || bad "R1 stamp missing"
 grep -q '"matched_rule_id":"R2"' "$T/logs/classified/safety.jsonl" && ok "safety.demand classified via R2" || bad "R2 stamp missing"
 grep -q '"matched_rule_id":"R3"' "$T/logs/classified/safety.jsonl" && ok "legacy programname classified via R3" || bad "R3 stamp missing"
 grep -q '"_raw":true' "$T/logs/classified/safety.jsonl" && ok "raw legacy message wrapped as raw payload" || bad "raw payload missing"
 
+# verify event-router /metrics sends a single clean HTTP response (no trailing null/HTTP frame)
+METRICS_RAW=$(curl -sk -i "$R/metrics")
+HTTP_COUNT=$(echo "$METRICS_RAW" | grep -c "^HTTP/")
+[[ "$HTTP_COUNT" -eq 1 ]] && ! echo "$METRICS_RAW" | grep -qx "null" \
+  && ok "event-router /metrics returns single clean HTTP response" \
+  || bad "event-router /metrics corrupted (HTTP_COUNT=$HTTP_COUNT)"
+
 # ---------------------------------------------------------------- 4. chain
 sleep 2
 REPORT=$(curl -sk "$A/verify")
 echo "$REPORT" | jq -e '.valid == true' >/dev/null && ok "chain verifies VALID" || bad "chain invalid: $(echo "$REPORT" | jq -c '.errors[:3]')"
 RECS=$(echo "$REPORT" | jq '.records')
-[[ "$RECS" -eq 3 ]] && ok "chain has 3 records" || bad "chain has $RECS records (expected 3)"
+[[ "$RECS" -eq 4 ]] && ok "chain has 4 records (repeated legacy safety event NOT dropped)" || bad "chain has $RECS records (expected 4)"
 EXPORT=$(curl -sk "$A/export/interventions?format=json")
 echo "$EXPORT" | jq -e '.records[] | select(.event._raw == true)' >/dev/null && ok "raw payload present in chain export" || bad "raw payload missing in export"
 echo "$EXPORT" | jq -e '.records[] | select(.event.software.component == "safety-plc")' >/dev/null && ok "software identification present in export" || bad "software block missing"
@@ -138,8 +148,18 @@ CODE=$(curl -sk -b "$T/cookies.txt" -o "$T/comp.html" -w "%{http_code}" "$C/comp
 CODE=$(curl -sk -o /dev/null -w "%{http_code}" "$C/")
 [[ "$CODE" == "303" ]] && ok "anonymous redirected to login" || bad "anonymous got $CODE"
 
-# ---------------------------------------------------------------- 6. policy editor + hot reload
+# ---------------------------------------------------------------- 6. policy editor + CSRF + hot reload
+# POST without CSRF token must be rejected (403)
 CODE=$(curl -sk -b "$T/cookies.txt" -o /dev/null -w "%{http_code}" -X POST "$C/policy" \
+  --data-urlencode "version=1.1" --data-urlencode "default_classification=operational")
+[[ "$CODE" == "403" ]] && ok "policy POST without CSRF rejected (403)" || bad "missing CSRF returned $CODE"
+# GET /logout must be rejected (405)
+CODE=$(curl -sk -b "$T/cookies.txt" -o /dev/null -w "%{http_code}" "$C/logout")
+[[ "$CODE" == "405" ]] && ok "GET /logout rejected (405)" || bad "GET /logout returned $CODE"
+
+CSRF=$(curl -sk -b "$T/cookies.txt" "$C/policy" | grep -o 'name="csrf_token" value="[^"]*"' | head -1 | cut -d'"' -f4)
+CODE=$(curl -sk -b "$T/cookies.txt" -o /dev/null -w "%{http_code}" -X POST "$C/policy" \
+  --data-urlencode "csrf_token=$CSRF" \
   --data-urlencode "version=1.1" \
   --data-urlencode "default_classification=operational" \
   --data-urlencode "rule_id=R1" --data-urlencode "rule_class=safety" \
@@ -156,6 +176,7 @@ UNCL=$(wc -l < "$T/logs/classified/unclassified.jsonl")
 [[ "$UNCL" -ge 1 ]] && ok "operational event now falls to default -> unclassified.jsonl" || bad "unclassified.jsonl empty"
 # invalid policy rejected
 CODE=$(curl -sk -b "$T/cookies.txt" -o /dev/null -w "%{http_code}" -X POST "$C/policy" \
+  --data-urlencode "csrf_token=$CSRF" \
   --data-urlencode "version=1.2" --data-urlencode "default_classification=operational" \
   --data-urlencode "rule_id=R9" --data-urlencode "rule_class=safety" \
   --data-urlencode 'rule_match={invalid json')
@@ -171,6 +192,7 @@ echo "$EXPORT" | jq -e '.records[] | select(.machine_id == "platform-console" an
 
 # ---------------------------------------------------------------- 8. RBAC
 curl -sk -b "$T/cookies.txt" -o /dev/null -X POST "$C/users/create" \
+  --data-urlencode "csrf_token=$CSRF" \
   --data-urlencode "username=auditor1" --data-urlencode "password=AuditorPass123" --data-urlencode "role=auditor"
 curl -sk -c "$T/aud.txt" -o /dev/null -X POST "$C/login" \
   --data-urlencode "username=auditor1" --data-urlencode "password=AuditorPass123"
@@ -178,13 +200,21 @@ CODE=$(curl -sk -b "$T/aud.txt" -o /dev/null -w "%{http_code}" "$C/policy")
 [[ "$CODE" == "403" ]] && ok "auditor blocked from policy editor (403)" || bad "auditor policy returned $CODE"
 CODE=$(curl -sk -b "$T/aud.txt" -o /dev/null -w "%{http_code}" "$C/compliance")
 [[ "$CODE" == "200" ]] && ok "auditor can open compliance read-out" || bad "auditor compliance returned $CODE"
-CODE=$(curl -sk -b "$T/aud.txt" -o /dev/null -w "%{http_code}" -H "X-Original-URL: https://mlp.local/api/audit/verify" "$C/auth/verify")
-[[ "$CODE" == "200" ]] && ok "forward_auth allows auditor on audit API" || bad "forward_auth audit returned $CODE"
-CODE=$(curl -sk -b "$T/aud.txt" -o /dev/null -w "%{http_code}" -H "X-Original-URL: https://mlp.local:9443/" "$C/auth/verify")
-[[ "$CODE" == "403" ]] && ok "forward_auth blocks auditor from Portainer (403)" || bad "forward_auth portainer returned $CODE"
-CODE=$(curl -sk -o /dev/null -w "%{http_code}" "$C/auth/verify")
+CODE=$(curl -sk -b "$T/aud.txt" -o /dev/null -w "%{http_code}" -H "X-Original-URL: /api/audit/verify" -H "X-Original-Method: GET" "$C/auth/verify?scope=audit")
+[[ "$CODE" == "200" ]] && ok "forward_auth allows auditor on read-only audit API" || bad "forward_auth audit returned $CODE"
+CODE=$(curl -sk -b "$T/aud.txt" -o /dev/null -w "%{http_code}" -H "X-Original-URL: /api/audit/ingest" -H "X-Original-Method: POST" "$C/auth/verify?scope=audit")
+[[ "$CODE" == "403" ]] && ok "forward_auth blocks write/ingest on audit scope (403)" || bad "forward_auth audit ingest returned $CODE"
+# Real Caddy Portainer request sends X-Original-URL: / (path only) + ?scope=portainer
+CODE=$(curl -sk -b "$T/aud.txt" -o /dev/null -w "%{http_code}" -H "X-Original-URL: /" "$C/auth/verify?scope=portainer")
+[[ "$CODE" == "403" ]] && ok "forward_auth blocks auditor from Portainer (403)" || bad "forward_auth portainer auditor returned $CODE"
+CODE=$(curl -sk -b "$T/cookies.txt" -o /dev/null -w "%{http_code}" -H "X-Original-URL: /" "$C/auth/verify?scope=portainer")
+[[ "$CODE" == "200" ]] && ok "forward_auth allows admin on Portainer (200)" || bad "forward_auth portainer admin returned $CODE"
+# Default-deny unrecognized/unscoped forward_auth requests
+CODE=$(curl -sk -b "$T/aud.txt" -o /dev/null -w "%{http_code}" -H "X-Original-URL: /" "$C/auth/verify")
+[[ "$CODE" == "403" ]] && ok "forward_auth default-denies unscoped path (403)" || bad "forward_auth unscoped returned $CODE"
+CODE=$(curl -sk -o /dev/null -w "%{http_code}" "$C/auth/verify?scope=grafana")
 [[ "$CODE" == "401" ]] && ok "forward_auth rejects anonymous (401)" || bad "forward_auth anonymous returned $CODE"
-HDRS=$(curl -sk -D - -o /dev/null -b "$T/aud.txt" -H "X-Original-URL: https://mlp.local/grafana/" "$C/auth/verify")
+HDRS=$(curl -sk -D - -o /dev/null -b "$T/aud.txt" -H "X-Original-URL: /grafana/" "$C/auth/verify?scope=grafana")
 echo "$HDRS" | grep -qi "X-MLP-User: auditor1" && ok "forward_auth injects X-MLP-User header" || bad "X-MLP-User header missing"
 
 # ---------------------------------------------------------------- 9. tamper detection live

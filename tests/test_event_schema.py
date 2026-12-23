@@ -157,6 +157,23 @@ class TestRawPayload(unittest.TestCase):
         b = es.make_raw_payload("E-STOP released", hostname="press-01")
         self.assertNotEqual(a["event_id"], b["event_id"])
 
+    def test_raw_payload_different_timestamp_different_id(self):
+        a = es.make_raw_payload("E-STOP pressed", hostname="press-01",
+                                programname="safetyplc", timereported="2027-01-20T10:00:00Z")
+        b = es.make_raw_payload("E-STOP pressed", hostname="press-01",
+                                programname="safetyplc", timereported="2027-01-20T14:00:00Z")
+        self.assertNotEqual(a["event_id"], b["event_id"])
+
+    def test_raw_payload_occurrence_id_disambiguates_same_timestamp(self):
+        a = es.make_raw_payload("E-STOP pressed", hostname="press-01",
+                                programname="safetyplc", timereported="2027-01-20T10:00:00Z",
+                                occurrence_id="100:0")
+        b = es.make_raw_payload("E-STOP pressed", hostname="press-01",
+                                programname="safetyplc", timereported="2027-01-20T10:00:00Z",
+                                occurrence_id="100:128")
+        self.assertNotEqual(a["event_id"], b["event_id"])
+        self.assertEqual(es.raw_envelope_of(a), a)
+
     def test_raw_envelope_roundtrip(self):
         payload = es.make_raw_payload("hello", hostname="h", programname="p")
         flat = dict(payload)

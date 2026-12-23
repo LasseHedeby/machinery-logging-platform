@@ -72,7 +72,9 @@ N=$(loki_count "|= \"smoke-syslog\"")
 [[ "${N:-0}" -ge 1 ]] && ok "syslog event found in Loki" || bad "syslog event NOT in Loki"
 
 echo "== 8. RBAC enforcement =="
+CSRF=$("${CURL[@]}" -b "$COOKIES" "$BASE/users" | grep -o 'name="csrf_token" value="[^"]*"' | head -1 | cut -d'"' -f4)
 "${CURL[@]}" -b "$COOKIES" -o /dev/null -X POST "$BASE/users/create" \
+  --data-urlencode "csrf_token=${CSRF}" \
   --data-urlencode "username=smoke-auditor" --data-urlencode "password=SmokeTest1234!" --data-urlencode "role=auditor"
 "${CURL[@]}" -c "$AUD_COOKIES" -o /dev/null -X POST "$BASE/login" \
   --data-urlencode "username=smoke-auditor" --data-urlencode "password=SmokeTest1234!"
@@ -80,10 +82,16 @@ CODE=$("${CURL[@]}" -b "$AUD_COOKIES" -o /dev/null -w "%{http_code}" "$BASE/api/
 [[ "$CODE" == "200" ]] && ok "auditor can read audit API" || bad "auditor audit API returned $CODE"
 CODE=$("${CURL[@]}" -b "$AUD_COOKIES" -o /dev/null -w "%{http_code}" "$BASE/policy")
 [[ "$CODE" == "403" ]] && ok "auditor cannot open policy editor (403)" || bad "auditor policy page returned $CODE"
+CODE=$(curl -sk --max-time 20 --resolve "${DOMAIN}:9443:127.0.0.1" -b "$AUD_COOKIES" -o /dev/null -w "%{http_code}" "https://${DOMAIN}:9443/")
+[[ "$CODE" == "403" ]] && ok "auditor blocked from Portainer :9443 (403)" || bad "auditor Portainer :9443 returned $CODE"
 CODE=$("${CURL[@]}" -o /dev/null -w "%{http_code}" "$BASE/")
 [[ "$CODE" == "303" ]] && ok "anonymous redirected to login (303)" || bad "anonymous status returned $CODE"
 CODE=$("${CURL[@]}" -b "$AUD_COOKIES" -o /dev/null -w "%{http_code}" "$BASE/api/audit/export/interventions?format=csv")
 [[ "$CODE" == "200" ]] && ok "auditor can export CSV via console proxy" || bad "CSV export returned $CODE"
+# Disable temporary smoke-auditor account so no hardcoded-password user remains active
+"${CURL[@]}" -b "$COOKIES" -o /dev/null -X POST "$BASE/users/action" \
+  --data-urlencode "csrf_token=${CSRF}" \
+  --data-urlencode "target=smoke-auditor" --data-urlencode "action=disable"
 
 echo "== 9. Grafana SSO proxy =="
 CODE=$("${CURL[@]}" -b "$COOKIES" -o /dev/null -w "%{http_code}" "$BASE/grafana/api/health")

@@ -34,12 +34,13 @@ class UserStore:
         self._init_db()
 
     def _connect(self):
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15)
         conn.row_factory = sqlite3.Row
         return conn
 
     def _init_db(self):
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -128,3 +129,15 @@ class UserStore:
             return None
         # role from DB wins (role changes apply without re-login)
         return {"u": user["username"], "r": user["role"]}
+
+    def csrf_token(self, session_cookie: str) -> str:
+        """Derive a per-session anti-CSRF token bound to the HttpOnly session cookie."""
+        if not session_cookie:
+            return ""
+        return hmac.new(self.secret, b"csrf:" + session_cookie.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def verify_csrf(self, session_cookie: str, token: str) -> bool:
+        if not session_cookie or not token:
+            return False
+        expected = self.csrf_token(session_cookie)
+        return hmac.compare_digest(expected, token)

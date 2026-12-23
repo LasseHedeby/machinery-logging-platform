@@ -18,7 +18,9 @@ Routes:
 import hashlib
 import json
 import os
+import posixpath
 import re
+import tempfile
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,7 +31,7 @@ import integrations as ig
 import views
 from common import event_schema as es
 from common import policy as pol
-from store import COOKIE_NAME, SESSION_TTL_SECONDS, UserStore
+from store import COOKIE_NAME, ROLES, SESSION_TTL_SECONDS, UserStore
 
 PORT = int(os.environ.get("PORT", "8080"))
 DB_PATH = os.environ.get("CONSOLE_DB", "/data/console.db")
@@ -42,6 +44,7 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 
 store = UserStore(DB_PATH, SECRET_KEY)
 state_lock = threading.Lock()
+policy_lock = threading.Lock()
 metrics = {"logins_success": 0, "logins_fail": 0, "audit_posts": 0, "audit_post_failures": 0}
 LAST_RELEASE = {"data": None, "error": None}
 LAST_APPLY = {"rc": None, "output": ""}
@@ -95,11 +98,16 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # ------------------------------------------------------------- helpers
-    def _send_html(self, code, html_text, extra_headers=None):
+    def _send_html(self, code, html_text, extra_headers=None, cache_no_store=True):
         body = html_text.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        if cache_no_store:
+            self.send_header("Cache-Control", "no-store")
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -110,6 +118,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -134,12 +143,42 @@ class Handler(BaseHTTPRequestHandler):
     def _user(self):
         return store.read_session(self._cookie(COOKIE_NAME))
 
+    def _csrf_token(self):
+        return store.csrf_token(self._cookie(COOKIE_NAME) or "")
+
+    def _csrf_input(self):
+        return f'<input type="hidden" name="csrf_token" value="{views.esc(self._csrf_token())}">'
+
+    def _layout(self, title, body, user=None, active="/", message=None):
+        return views.layout(
+            title, body, user=user, active=active, message=message,
+            csrf_token=self._csrf_token() if user else "",
+            host=self.headers.get("Host"),
+        )
+
     def _form(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            return {}
         if length <= 0 or length > 256 * 1024:
+            if length > 256 * 1024:
+                self.close_connection = True
             return {}
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
         return urllib.parse.parse_qs(raw, keep_blank_values=True)
+
+    def _require_csrf(self, form, user, active="/"):
+        token = (form.get("csrf_token") or [""])[0]
+        if not store.verify_csrf(self._cookie(COOKIE_NAME) or "", token):
+            self._send_html(403, self._layout(
+                "Forbidden",
+                "<h1>403 — invalid or missing CSRF token</h1>"
+                "<p>Please reload the page and submit the form again.</p>",
+                user, active))
+            return False
+        return True
 
     def _require(self, roles, active):
         """Returns user dict or None (response already sent)."""
@@ -148,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
             self._redirect("/login")
             return None
         if user["r"] not in roles:
-            self._send_html(403, views.layout("Forbidden",
+            self._send_html(403, self._layout("Forbidden",
                                               "<h1>403 — insufficient role</h1>"
                                               f"<p>Your role <b>{views.esc(user['r'])}</b> cannot open this page.</p>",
                                               user, active))
@@ -173,11 +212,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send_html(200, views.login_page())
         elif path == "/logout":
-            cookie = (f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
-                      + ("; Secure" if COOKIE_SECURE else ""))
-            self._redirect("/login", {"Set-Cookie": cookie})
+            self._send_html(405, self._layout("Method Not Allowed",
+                                              "<h1>405 — use POST to log out</h1>",
+                                              self._user()),
+                            extra_headers={"Allow": "POST"})
         elif path == "/auth/verify":
-            self._auth_verify()
+            self._auth_verify(query)
         elif path == "/api/health":
             self._send_json(200, {"status": "ok", "version": CONSOLE_VERSION})
         elif path == "/metrics":
@@ -193,13 +233,15 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/updates":
             self._page_updates_get(query)
         else:
-            self._send_html(404, views.layout("Not found", "<h1>404</h1>", self._user()))
+            self._send_html(404, self._layout("Not found", "<h1>404</h1>", self._user()))
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path == "/login":
             self._login()
+        elif path == "/logout":
+            self._logout()
         elif path == "/policy":
             self._page_policy_post()
         elif path == "/users/create":
@@ -213,12 +255,30 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/updates/apply":
             self._updates_apply()
         elif path == "/api/alerts":
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(min(length, 65536)).decode("utf-8", errors="replace")
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self.close_connection = True
+                self._send_json(400, {"error": "invalid Content-Length"})
+                return
+            if length > 65536:
+                self.close_connection = True
+                self._send_json(413, {"error": "payload too large"})
+                return
+            body = self.rfile.read(max(length, 0)).decode("utf-8", errors="replace")
             log(f"alert webhook: {body[:500]}")
             self._send_json(200, {"status": "logged"})
         else:
             self._send_json(404, {"error": "not found"})
+
+    def _logout(self):
+        user = self._user()
+        form = self._form()
+        if user and not self._require_csrf(form, user, "/"):
+            return
+        cookie = (f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+                  + ("; Secure" if COOKIE_SECURE else ""))
+        self._redirect("/login", {"Set-Cookie": cookie})
 
     # ------------------------------------------------------------- login
     def _login(self):
@@ -248,32 +308,52 @@ class Handler(BaseHTTPRequestHandler):
             self._send_html(401, views.login_page("Invalid username or password"))
 
     # ------------------------------------------------------------- forward_auth
-    def _auth_verify(self):
+    def _auth_verify(self, query=""):
         user = self._user()
         if not user:
             self.send_response(401)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        qs = urllib.parse.parse_qs(query)
+        scope = (qs.get("scope") or [""])[0].strip().lower()
         original = self.headers.get("X-Original-URL", "/")
-        path = urllib.parse.urlparse(original).path
+        raw_path = urllib.parse.urlparse(original).path or "/"
+        path = posixpath.normpath(raw_path)
+        method = (self.headers.get("X-Original-Method") or "GET").upper()
         role = user["r"]
-        # forward_auth only runs on the /grafana, /api/audit and :9443 (portainer)
-        # Caddy routes; the audit API paths may arrive stripped (/api/audit removed).
-        audit_paths = {"/verify", "/export/interventions", "/anchors", "/anchor",
-                       "/anchor/latest", "/pubkey", "/ingest", "/health", "/metrics"}
-        if path.startswith("/portainer") or ":9443" in original:
+        # Explicit upstream scope from Caddy (?scope=portainer|audit|grafana),
+        # with fallback matching only on well-known prefixes; default-deny otherwise.
+        audit_ro_paths = {"/verify", "/export/interventions", "/anchors",
+                          "/anchor/latest", "/pubkey", "/health"}
+        if scope == "portainer" or path == "/portainer" or path.startswith("/portainer/") or ":9443" in original:
+            resolved_scope = "portainer"
             allowed = {"admin"}
-        elif path.startswith("/api/audit") or path in audit_paths:
+        elif scope == "audit" or path == "/api/audit" or path.startswith("/api/audit/") or path in audit_ro_paths:
+            resolved_scope = "audit"
+            subpath = path[len("/api/audit"):] if path.startswith("/api/audit") else path
+            subpath = posixpath.normpath(subpath or "/")
+            if method not in ("GET", "HEAD") or subpath not in audit_ro_paths:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             allowed = {"admin", "auditor"}
-        else:
+        elif scope == "grafana" or path == "/grafana" or path.startswith("/grafana/"):
+            resolved_scope = "grafana"
             allowed = {"admin", "operator", "auditor", "viewer"}
+        else:
+            # Default-deny unrecognized or unscoped forward_auth requests
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if role not in allowed:
             self.send_response(403)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if path.startswith("/grafana"):
+        if resolved_scope == "grafana":
             db_user = store.get_user(user["u"])
             if db_user and db_user.get("synced_role") != role:
                 ok, info = ig.grafana_sync_user(user["u"], role)
@@ -360,7 +440,7 @@ class Handler(BaseHTTPRequestHandler):
                   "<a href='/grafana/' target='_blank' rel='noopener'>Grafana dashboards &#8599;</a> · "
                   "<a href='/compliance'>Compliance read-out</a> · "
                   "<a href='/policy'>Classification policy</a></p>")
-        self._send_html(200, views.layout("Status", body, user, "/", self._msg_from_query(query)))
+        self._send_html(200, self._layout("Status", body, user, "/", self._msg_from_query(query)))
 
     # ------------------------------------------------------------- policy page
     def _load_policy_for_edit(self):
@@ -377,7 +457,7 @@ class Handler(BaseHTTPRequestHandler):
         policy, err = self._load_policy_for_edit()
         if err:
             body = f"<h1>Classification policy</h1><p class='err'>Cannot load policy: {views.esc(err)}</p>"
-            self._send_html(200, views.layout("Policy", body, user, "/policy"))
+            self._send_html(200, self._layout("Policy", body, user, "/policy"))
             return
         rows_html = ""
         for rule in policy.get("rules", []):
@@ -391,6 +471,7 @@ Every message is stamped with its classification and matched rule. Saving is aud
 Match is a JSON object, e.g. <code>{{"field":"category","equals":"intervention"}}</code>,
 <code>{{"programname":"safetyplc"}}</code>, <code>{{"source_ip":"192.168.10.50","msg_regex":"login"}}</code>.</p>
 <form method="post" action="/policy">
+  {self._csrf_input()}
   <p>Policy version: <input name="version" value="{views.esc(policy.get('version', '1.0'))}" size="8">
      &nbsp; Default classification for unmatched messages:
      <select name="default_classification">
@@ -412,7 +493,7 @@ function addRule() {{
 function removeRule(btn) {{ btn.closest('.rule-row').remove(); }}
 </script>
 """
-        self._send_html(200, views.layout("Classification policy", body, user, "/policy",
+        self._send_html(200, self._layout("Classification policy", body, user, "/policy",
                                           self._msg_from_query(query)))
 
     def _rule_row_html(self, rid, classification, match_json):
@@ -433,6 +514,8 @@ function removeRule(btn) {{ btn.closest('.rule-row').remove(); }}
         if not user:
             return
         form = self._form()
+        if not self._require_csrf(form, user, "/policy"):
+            return
         version = (form.get("version") or ["1.0"])[0].strip() or "1.0"
         default = (form.get("default_classification") or ["operational"])[0]
         ids = form.get("rule_id") or []
@@ -460,12 +543,23 @@ function removeRule(btn) {{ btn.closest('.rule-row').remove(); }}
             body = ("<h1>Classification policy</h1><div class='msg err'><b>Policy not saved:</b><ul>"
                     + "".join(f"<li>{views.esc(e)}</li>" for e in errors) + "</ul></div>"
                     "<p><a href='/policy'>Back to editor</a></p>")
-            self._send_html(400, views.layout("Policy error", body, user, "/policy"))
+            self._send_html(400, self._layout("Policy error", body, user, "/policy"))
             return
-        tmp = POLICY_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            yaml.safe_dump(policy, f, sort_keys=False, allow_unicode=True)
-        os.replace(tmp, POLICY_FILE)
+        with policy_lock:
+            pdir = os.path.dirname(os.path.abspath(POLICY_FILE))
+            fd, tmp = tempfile.mkstemp(prefix=".policy.", suffix=".tmp", dir=pdir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    yaml.safe_dump(policy, f, sort_keys=False, allow_unicode=True)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, POLICY_FILE)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         console_event(user["u"], "policy_save",
                       details={"version": version, "rules": len(rules), "default": default})
         log(f"policy saved by {user['u']}: version={version} rules={len(rules)}")
@@ -476,10 +570,12 @@ function removeRule(btn) {{ btn.closest('.rule-row').remove(); }}
         user = self._require({"admin"}, "/users")
         if not user:
             return
+        csrf_hidden = self._csrf_input()
         rows = []
         for u in store.list_users():
             enabled = "yes" if u["enabled"] else "<span class='err'>no</span>"
             role_form = (f"<form class='inline' method='post' action='/users/action'>"
+                         f"{csrf_hidden}"
                          f"<input type='hidden' name='target' value='{views.esc(u['username'])}'>"
                          f"<input type='hidden' name='action' value='set_role'>"
                          f"<select name='role'>" + "".join(
@@ -488,6 +584,7 @@ function removeRule(btn) {{ btn.closest('.rule-row').remove(); }}
                          f"</select> <button class='small' type='submit'>set</button></form>")
             toggle = ("disable" if u["enabled"] else "enable")
             toggle_form = (f"<form class='inline' method='post' action='/users/action'>"
+                           f"{csrf_hidden}"
                            f"<input type='hidden' name='target' value='{views.esc(u['username'])}'>"
                            f"<input type='hidden' name='action' value='{toggle}'>"
                            f"<button class='small {'danger' if toggle == 'disable' else ''}' "
@@ -499,6 +596,7 @@ function removeRule(btn) {{ btn.closest('.rule-row').remove(); }}
 {views.table(["username", "role", "enabled", "created", "change role", ""], rows)}
 <h2>Create user</h2>
 <form method="post" action="/users/create" style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">
+  {csrf_hidden}
   <input name="username" placeholder="username" required>
   <input name="password" type="password" placeholder="password (min 10 chars)" required>
   <select name="role">
@@ -512,13 +610,15 @@ function removeRule(btn) {{ btn.closest('.rule-row').remove(); }}
 <p class="muted">Roles: admin = everything · operator = dashboards/ops · auditor = compliance read-out ·
 viewer = read-only. Roles sync to Grafana (Admin/Editor/Viewer/Viewer). All changes are audited into the chain.</p>
 """
-        self._send_html(200, views.layout("Users", body, user, "/users", self._msg_from_query(query)))
+        self._send_html(200, self._layout("Users", body, user, "/users", self._msg_from_query(query)))
 
     def _users_create(self):
         user = self._require({"admin"}, "/users")
         if not user:
             return
         form = self._form()
+        if not self._require_csrf(form, user, "/users"):
+            return
         username = (form.get("username") or [""])[0].strip()
         password = (form.get("password") or [""])[0]
         role = (form.get("role") or ["viewer"])[0]
@@ -527,7 +627,7 @@ viewer = read-only. Roles sync to Grafana (Admin/Editor/Viewer/Viewer). All chan
             error = "username must be 3-32 chars of letters, digits, dot, dash, underscore"
         elif len(password) < 10:
             error = "password must be at least 10 characters"
-        elif role not in ("admin", "operator", "auditor", "viewer"):
+        elif role not in ROLES:
             error = "invalid role"
         elif store.get_user(username):
             error = "username already exists"
@@ -547,6 +647,8 @@ viewer = read-only. Roles sync to Grafana (Admin/Editor/Viewer/Viewer). All chan
         if not user:
             return
         form = self._form()
+        if not self._require_csrf(form, user, "/users"):
+            return
         target = (form.get("target") or [""])[0]
         action = (form.get("action") or [""])[0]
         if target == user["u"] and action in ("disable", "set_role"):
@@ -561,6 +663,9 @@ viewer = read-only. Roles sync to Grafana (Admin/Editor/Viewer/Viewer). All chan
             store.set_enabled(target, False)
         elif action == "set_role":
             role = (form.get("role") or ["viewer"])[0]
+            if role not in ROLES:
+                self._redirect("/users?error=" + urllib.parse.quote("invalid role"))
+                return
             store.set_role(target, role)
             ok, info = ig.grafana_sync_user(target, role)
             if ok:
@@ -583,6 +688,9 @@ viewer = read-only. Roles sync to Grafana (Admin/Editor/Viewer/Viewer). All chan
     def _compliance_verify(self):
         user = self._require({"admin", "auditor"}, "/compliance")
         if not user:
+            return
+        form = self._form()
+        if not self._require_csrf(form, user, "/compliance"):
             return
         self._render_compliance(user, "", fresh=True)
 
@@ -621,6 +729,7 @@ last seq: {report.get('last_seq')} · key: {views.esc(report.get('key_id'))}</p>
 Format specification: <code>docs/event-schema.md</code> (versioned). All read-outs are read-only.</p>
 {verify_html}
 <form method="post" action="/compliance/verify" style="margin:12px 0">
+  {self._csrf_input()}
   <button type="submit" class="secondary">Re-run verification now</button>
 </form>
 <h2>Export intervention log</h2>
@@ -633,7 +742,7 @@ Format specification: <code>docs/event-schema.md</code> (versioned). All read-ou
 CLI equivalent on the host: <code>docker compose exec audit-anchor python /app/verify.py --data-dir /data --keys-dir /keys</code></p>
 {anchors_html}
 """
-        self._send_html(200, views.layout("Compliance read-out", body, user, "/compliance",
+        self._send_html(200, self._layout("Compliance read-out", body, user, "/compliance",
                                           self._msg_from_query(query)))
 
     # ------------------------------------------------------------- updates
@@ -643,25 +752,32 @@ CLI equivalent on the host: <code>docker compose exec audit-anchor python /app/v
             return
         services, err = ig.parse_compose_services()
         rows = [[views.esc(s["service"]), f"<code>{views.esc(s['image'])}</code>"] for s in services]
+        with state_lock:
+            rel_data = LAST_RELEASE["data"]
+            rel_err = LAST_RELEASE["error"]
+            apply_rc = LAST_APPLY["rc"]
+            apply_out = LAST_APPLY["output"]
         release_html = ""
-        if LAST_RELEASE["data"]:
-            r = LAST_RELEASE["data"]
+        if rel_data:
+            r = rel_data
             release_html = (f"<div class='msg ok'>Latest GitHub release: <b>{views.esc(r['tag'])}</b> "
                             f"({views.esc(r['published_at'])}) — <a href='{views.esc(r['url'])}' "
                             f"target='_blank' rel='noopener'>release notes &#8599;</a></div>")
-        elif LAST_RELEASE["error"]:
-            release_html = f"<div class='msg err'>Update check: {views.esc(LAST_RELEASE['error'])}</div>"
+        elif rel_err:
+            release_html = f"<div class='msg err'>Update check: {views.esc(rel_err)}</div>"
         apply_html = ""
-        if LAST_APPLY["rc"] is not None:
-            cls = "ok" if LAST_APPLY["rc"] == 0 else "err"
-            apply_html = (f"<h2>Last apply result (rc={LAST_APPLY['rc']})</h2>"
-                          f"<pre class='{cls}'>{views.esc(LAST_APPLY['output'][-3000:])}</pre>")
+        if apply_rc is not None:
+            cls = "ok" if apply_rc == 0 else "err"
+            apply_html = (f"<h2>Last apply result (rc={apply_rc})</h2>"
+                          f"<pre class='{cls}'>{views.esc(apply_out[-3000:])}</pre>")
+        csrf_hidden = self._csrf_input()
         body = f"""
 <h1>Update center</h1>
 <p class="muted">Installed components (from <code>docker-compose.yml</code>):</p>
 {views.table(["service", "image"], rows) if not err else f"<p class='err'>{views.esc(err)}</p>"}
 <h2>Check for platform updates</h2>
 <form method="post" action="/updates/check" style="display:inline">
+  {csrf_hidden}
   <button type="submit" class="secondary">Check GitHub releases now</button>
 </form>
 <p class="muted">Requires internet access. Repository: <code>{views.esc(ig.GITHUB_REPO) or '(not configured)'}</code></p>
@@ -671,20 +787,25 @@ CLI equivalent on the host: <code>docker compose exec audit-anchor python /app/v
 Requires the Docker socket mounted into the console — see security notes in the docs.
 <strong>All apply actions are audited into the chain.</strong></p>
 <form method="post" action="/updates/apply">
+  {csrf_hidden}
   <label><input type="checkbox" name="confirm" value="yes" required> I understand the stack will be restarted</label><br><br>
   <button type="submit" class="danger">Pull &amp; apply update (audited)</button>
 </form>
 {apply_html}
 """
-        self._send_html(200, views.layout("Updates", body, user, "/updates", self._msg_from_query(query)))
+        self._send_html(200, self._layout("Updates", body, user, "/updates", self._msg_from_query(query)))
 
     def _updates_check(self):
         user = self._require({"admin"}, "/updates")
         if not user:
             return
+        form = self._form()
+        if not self._require_csrf(form, user, "/updates"):
+            return
         data, error = ig.github_latest_release()
-        LAST_RELEASE["data"] = data
-        LAST_RELEASE["error"] = error
+        with state_lock:
+            LAST_RELEASE["data"] = data
+            LAST_RELEASE["error"] = error
         log(f"update check by {user['u']}: {data or error}")
         self._redirect("/updates")
 
@@ -693,23 +814,38 @@ Requires the Docker socket mounted into the console — see security notes in th
         if not user:
             return
         form = self._form()
+        if not self._require_csrf(form, user, "/updates"):
+            return
         if (form.get("confirm") or [""])[0] != "yes":
             self._redirect("/updates?error=" + urllib.parse.quote("confirmation required"))
             return
-        tag = (LAST_RELEASE["data"] or {}).get("tag") or "unknown"
-        rc, output = ig.compose_apply()
-        LAST_APPLY["rc"] = rc
-        LAST_APPLY["output"] = output
+        with state_lock:
+            tag = (LAST_RELEASE["data"] or {}).get("tag") or "unknown"
         version_hash = hashlib.sha256(f"mlp-platform-{tag}".encode()).hexdigest()
-        event = es.new_event(
+        # Audit BEFORE running compose up -d so self-recreation of the console
+        # container cannot drop the intervention record from the chain.
+        start_event = es.new_event(
             machine_id="platform-console", event_type="intervention.software_upload",
             severity="warning",
             actor={"type": "user", "id": user["u"], "auth_method": "console-session"},
-            software={"component": "mlp-platform", "version_from": "running",
+            software={"component": "mlp-platform", "version_from": CONSOLE_VERSION,
                       "version_to": tag, "hash_sha256": version_hash},
-            details={"action": "platform_update", "rc": rc, "output_tail": output[-500:]},
+            details={"action": "platform_update_started"},
+            result="success")
+        ig.audit_post_event(start_event)
+        rc, output = ig.compose_apply()
+        with state_lock:
+            LAST_APPLY["rc"] = rc
+            LAST_APPLY["output"] = output
+        done_event = es.new_event(
+            machine_id="platform-console", event_type="intervention.software_upload",
+            severity="warning",
+            actor={"type": "user", "id": user["u"], "auth_method": "console-session"},
+            software={"component": "mlp-platform", "version_from": CONSOLE_VERSION,
+                      "version_to": tag, "hash_sha256": version_hash},
+            details={"action": "platform_update_completed", "rc": rc, "output_tail": output[-500:]},
             result="success" if rc == 0 else "failure")
-        ig.audit_post_event(event)
+        ig.audit_post_event(done_event)
         log(f"update apply by {user['u']}: rc={rc} tag={tag}")
         self._redirect("/updates")
 

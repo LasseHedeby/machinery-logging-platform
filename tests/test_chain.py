@@ -4,13 +4,16 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 SERVICES = os.path.join(os.path.dirname(__file__), "..", "services")
 sys.path.insert(0, os.path.abspath(SERVICES))                      # for `common` package
 sys.path.insert(0, os.path.abspath(os.path.join(SERVICES, "audit-anchor")))  # for `chain`
 
 import chain as ch  # noqa: E402
+import verify as ver  # noqa: E402
 from common import event_schema as es  # noqa: E402
 
 
@@ -260,6 +263,75 @@ class TestExport(ChainTestBase):
         self.assertEqual(payload["records"][0]["machine_id"], "press-02")
         data, _ = self.store.export(frm="2999-01-01T00:00:00Z", fmt="json")
         self.assertEqual(json.loads(data.decode())["record_count"], 0)
+
+
+class TestConcurrencyAndLokiVerify(ChainTestBase):
+    def test_concurrent_append_anchor_and_verify(self):
+        errors = []
+        n_threads = 8
+        per_thread = 25
+
+        def worker(tid):
+            try:
+                for i in range(per_thread):
+                    self.store.append_event(make_event(tid * 1000 + i), PLATFORM)
+            except Exception as e:
+                errors.append(e)
+
+        def anchor_worker():
+            try:
+                for _ in range(10):
+                    self.store.create_anchor()
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(n_threads)]
+        threads += [threading.Thread(target=anchor_worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        report = self.store.verify()
+        self.assertTrue(report["valid"], report["errors"])
+        self.assertEqual(report["records"], n_threads * per_thread)
+
+    def test_loki_crosscheck_filters_safety_and_validates_timestamps(self):
+        ev = make_event(1)
+        self.store.append_event(ev, PLATFORM)
+        flat = dict(ev)
+        flat["event_sha256"] = es.event_hash(ev)
+        loki_resp = json.dumps({
+            "status": "success",
+            "data": {"result": [{"values": [["1700000000000000000", json.dumps(flat)]]}]},
+        }).encode("utf-8")
+
+        captured = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return loki_resp
+
+        def fake_urlopen(url, timeout=15):
+            captured["url"] = url
+            return FakeResp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            errs, checked = ver.loki_crosscheck(self.store, "http://loki:3100", 100)
+        self.assertEqual(errs, [])
+        self.assertEqual(checked, 1)
+        self.assertIn("classification%3D%22safety%22", captured["url"])
+
+        # Invalid --from timestamp must return clean error, not AttributeError
+        errs, checked = ver.loki_crosscheck(self.store, "http://loki:3100", 100, frm="not-a-date")
+        self.assertTrue(any("invalid --from" in e for e in errs), errs)
+        self.assertEqual(checked, 0)
 
 
 if __name__ == "__main__":

@@ -13,24 +13,48 @@ https://{$CADDY_DOMAIN:localhost} {
 	tls internal
 	encode zstd gzip
 
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	# Block internal-only console endpoints from external access
+	@console_internal path /metrics /api/alerts /auth/verify /auth/verify/*
+	handle @console_internal {
+		respond "Not Found" 404
+	}
+
 	# Grafana dashboards — SSO via console session
 	route /grafana/* {
 		forward_auth console:8080 {
-			uri /auth/verify
+			uri /auth/verify?scope=grafana
 			header_up Cookie {http.request.header.Cookie}
 			header_up X-Original-URL {http.request.uri}
+			header_up X-Original-Method {http.request.method}
 			copy_headers X-MLP-User X-MLP-Role
 		}
 		reverse_proxy grafana:3000
 	}
 
-	# Audit-anchor API (compliance read-out) — auditor or admin role.
-	# Auth runs before the prefix strip so X-Original-URL keeps /api/audit/...
+	# Audit-anchor read-out API — auditor or admin role, read-only GET/HEAD only.
+	# Internal write/metrics endpoints (/ingest, /anchor, /metrics) are blocked.
 	route /api/audit/* {
+		@audit_non_ro {
+			not method GET HEAD
+		}
+		handle @audit_non_ro {
+			respond "Method Not Allowed" 405
+		}
+		@audit_internal path /api/audit/ingest* /api/audit/anchor /api/audit/metrics*
+		handle @audit_internal {
+			respond "Not Found" 404
+		}
 		forward_auth console:8080 {
-			uri /auth/verify
+			uri /auth/verify?scope=audit
 			header_up Cookie {http.request.header.Cookie}
 			header_up X-Original-URL {http.request.uri}
+			header_up X-Original-Method {http.request.method}
 			copy_headers X-MLP-User X-MLP-Role
 		}
 		uri strip_prefix /api/audit
@@ -51,14 +75,15 @@ https://{$CADDY_DOMAIN:localhost} {
 }
 
 # Portainer on a dedicated port (Portainer does not support subpaths).
-# Admin role required via forward_auth; Portainer keeps its own login (SSO roadmap).
+# Admin role required via forward_auth (?scope=portainer); Portainer keeps its own login.
 https://{$CADDY_DOMAIN:localhost}:9443 {
 	tls internal
 	route {
 		forward_auth console:8080 {
-			uri /auth/verify
+			uri /auth/verify?scope=portainer
 			header_up Cookie {http.request.header.Cookie}
 			header_up X-Original-URL {http.request.uri}
+			header_up X-Original-Method {http.request.method}
 			copy_headers X-MLP-User X-MLP-Role
 		}
 		reverse_proxy portainer:9000

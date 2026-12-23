@@ -19,15 +19,21 @@ from common import event_schema as es
 
 
 def loki_crosscheck(store, loki_url, limit, frm=None, to=None):
-    """Compare chain event hashes with the copies stored in Loki."""
+    """Compare chain event hashes with the safety-class copies stored in Loki."""
     errors = []
     checked = 0
-    query = '{job="mlp/events"}'
+    query = '{job="mlp/events",classification="safety"}'
     params = {"query": query, "limit": str(limit), "direction": "forward"}
     if frm:
-        params["start"] = str(int(es.parse_timestamp(frm).timestamp() * 1e9))
+        frm_dt = es.parse_timestamp(frm)
+        if frm_dt is None:
+            return [f"invalid --from timestamp: {frm!r}"], 0
+        params["start"] = str(int(frm_dt.timestamp() * 1e9))
     if to:
-        params["end"] = str(int(es.parse_timestamp(to).timestamp() * 1e9))
+        to_dt = es.parse_timestamp(to)
+        if to_dt is None:
+            return [f"invalid --to timestamp: {to!r}"], 0
+        params["end"] = str(int(to_dt.timestamp() * 1e9))
     url = loki_url.rstrip("/") + "/loki/api/v1/query_range?" + urllib.parse.urlencode(params)
     try:
         with urllib.request.urlopen(url, timeout=15) as resp:

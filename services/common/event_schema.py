@@ -174,12 +174,16 @@ def raw_envelope_of(flat_line: dict) -> dict:
 
 
 def make_raw_payload(msg, hostname=None, programname=None, source_ip=None,
-                     syslog_severity=None, timereported=None, received_at=None) -> dict:
+                     syslog_severity=None, timereported=None, received_at=None,
+                     occurrence_id=None) -> dict:
     """Wrap a non-JSON syslog message as a chain-able raw payload.
 
-    event_id is deterministic (UUIDv5 over the payload hash) so that retries
-    after a lost response remain idempotent.
+    event_id is deterministic (UUIDv5 over the payload fields including
+    timestamp and optional occurrence_id) so retries after a lost response
+    remain idempotent while repeated occurrences of the same message at
+    different times or file offsets get distinct IDs.
     """
+    ts = timereported or received_at or utc_now_iso()
     core = {
         "_raw": True,
         "msg": msg or "",
@@ -187,10 +191,13 @@ def make_raw_payload(msg, hostname=None, programname=None, source_ip=None,
         "programname": programname,
         "source_ip": source_ip,
         "syslog_severity": syslog_severity,
+        "timestamp": ts,
     }
-    digest = event_hash(core)
+    id_input = dict(core)
+    if occurrence_id is not None:
+        id_input["_occurrence_id"] = str(occurrence_id)
+    digest = event_hash(id_input)
     payload = dict(core)
     payload["event_id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, "mlp-raw-" + digest))
-    payload["timestamp"] = timereported or received_at or utc_now_iso()
     payload["machine_id"] = hostname or "unknown"
     return payload

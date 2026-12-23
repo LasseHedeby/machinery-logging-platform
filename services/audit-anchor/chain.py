@@ -16,6 +16,7 @@ import csv
 import io
 import json
 import os
+import threading
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -44,6 +45,7 @@ def _unb64(s: str) -> bytes:
 
 class ChainStore:
     def __init__(self, data_dir, keys_dir, create_keys=True):
+        self._lock = threading.RLock()
         self.data_dir = data_dir
         self.keys_dir = keys_dir
         os.makedirs(data_dir, exist_ok=True)
@@ -69,10 +71,14 @@ class ChainStore:
         elif create:
             priv = Ed25519PrivateKey.generate()
             pub = priv.public_key()
-            with open(priv_path, "wb") as f:
-                f.write(priv.private_bytes(serialization.Encoding.PEM,
-                                           serialization.PrivateFormat.PKCS8,
-                                           serialization.NoEncryption()))
+            priv_bytes = priv.private_bytes(serialization.Encoding.PEM,
+                                            serialization.PrivateFormat.PKCS8,
+                                            serialization.NoEncryption())
+            fd = os.open(priv_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(priv_bytes)
+                f.flush()
+                os.fsync(f.fileno())
             os.chmod(priv_path, 0o600)
             with open(pub_path, "wb") as f:
                 f.write(pub.public_bytes(serialization.Encoding.PEM,
@@ -123,58 +129,61 @@ class ChainStore:
         if not isinstance(event, dict) or not event.get("event_id"):
             raise ValueError("event must be an object with event_id")
         eid = event["event_id"]
-        if eid in self._event_index:
-            return self._event_index[eid], False
-        prev = self.records[-1]["record_hash"] if self.records else GENESIS_HASH
-        core = {
-            "seq": (self.records[-1]["seq"] + 1) if self.records else 1,
-            "machine_id": event.get("machine_id", ""),
-            "event_id": eid,
-            "event_timestamp": event.get("timestamp", ""),
-            "ingested_at": es.utc_now_iso(),
-            "event_sha256": es.event_hash(event),
-            "prev_record_hash": prev,
-        }
-        record = dict(core)
-        record["record_hash"] = es.sha256_hex(es.canonicalize(core))
-        record["event"] = event
-        record["platform"] = platform or {}
-        self._append_jsonl(self.chain_path, record)
-        self.records.append(record)
-        self._event_index[eid] = record
-        return record, True
+        with self._lock:
+            if eid in self._event_index:
+                return self._event_index[eid], False
+            prev = self.records[-1]["record_hash"] if self.records else GENESIS_HASH
+            core = {
+                "seq": (self.records[-1]["seq"] + 1) if self.records else 1,
+                "machine_id": event.get("machine_id", ""),
+                "event_id": eid,
+                "event_timestamp": event.get("timestamp", ""),
+                "ingested_at": es.utc_now_iso(),
+                "event_sha256": es.event_hash(event),
+                "prev_record_hash": prev,
+            }
+            record = dict(core)
+            record["record_hash"] = es.sha256_hex(es.canonicalize(core))
+            record["event"] = event
+            record["platform"] = platform or {}
+            self._append_jsonl(self.chain_path, record)
+            self.records.append(record)
+            self._event_index[eid] = record
+            return record, True
 
     def create_anchor(self):
         """Seal the current chain head into a signed anchor. None if nothing new."""
-        if not self.records:
-            return None
-        last_seq = self.records[-1]["seq"]
-        if self.anchors and self.anchors[-1].get("last_seq", 0) >= last_seq:
-            return None
-        if self._priv is None:
-            raise RuntimeError("no private key available for anchoring")
-        first_seq = (self.anchors[-1]["last_seq"] + 1) if self.anchors else self.records[0]["seq"]
-        core = {
-            "anchor_seq": (self.anchors[-1]["anchor_seq"] + 1) if self.anchors else 1,
-            "created_at": es.utc_now_iso(),
-            "first_seq": first_seq,
-            "last_seq": last_seq,
-            "chain_head": self.records[-1]["record_hash"],
-            "record_count": len(self.records),
-            "key_id": self.key_id,
-        }
-        anchor = dict(core)
-        anchor["signature"] = _b64(self._priv.sign(es.canonicalize(core)))
-        self._append_jsonl(self.anchors_path, anchor)
-        self.anchors.append(anchor)
-        return anchor
+        with self._lock:
+            if not self.records:
+                return None
+            last_seq = self.records[-1]["seq"]
+            if self.anchors and self.anchors[-1].get("last_seq", 0) >= last_seq:
+                return None
+            if self._priv is None:
+                raise RuntimeError("no private key available for anchoring")
+            first_seq = (self.anchors[-1]["last_seq"] + 1) if self.anchors else self.records[0]["seq"]
+            core = {
+                "anchor_seq": (self.anchors[-1]["anchor_seq"] + 1) if self.anchors else 1,
+                "created_at": es.utc_now_iso(),
+                "first_seq": first_seq,
+                "last_seq": last_seq,
+                "chain_head": self.records[-1]["record_hash"],
+                "record_count": len(self.records),
+                "key_id": self.key_id,
+            }
+            anchor = dict(core)
+            anchor["signature"] = _b64(self._priv.sign(es.canonicalize(core)))
+            self._append_jsonl(self.anchors_path, anchor)
+            self.anchors.append(anchor)
+            return anchor
 
     # ----------------------------------------------------------- verification
     def verify(self) -> dict:
         """Recompute everything from DISK (detects external tampering)."""
+        with self._lock:
+            records = self._read_jsonl(self.chain_path)
+            anchors = self._read_jsonl(self.anchors_path)
         errors = []
-        records = self._read_jsonl(self.chain_path)
-        anchors = self._read_jsonl(self.anchors_path)
         recomputed = {}
         prev = GENESIS_HASH
         expected_seq = 1
@@ -200,6 +209,7 @@ class ChainStore:
             prev = rh
             expected_seq += 1
         last_anchor_seq = 0
+        prev_last_seq = 0
         for j, anc in enumerate(anchors):
             if not isinstance(anc, dict) or "_parse_error" in anc:
                 errors.append(f"anchor line {j + 1}: unparseable")
@@ -215,14 +225,23 @@ class ChainStore:
                     self._pub.verify(_unb64(sig), es.canonicalize(core))
                 except Exception:
                     errors.append(f"anchor seq={anc.get('anchor_seq')}: INVALID signature")
-            if anc.get("anchor_seq") != last_anchor_seq + 1:
+            aseq = anc.get("anchor_seq")
+            if not isinstance(aseq, int) or aseq != last_anchor_seq + 1:
                 errors.append(f"anchor line {j + 1}: anchor_seq not monotonic")
-            last_anchor_seq = anc.get("anchor_seq", last_anchor_seq)
-            head_at = recomputed.get(anc.get("last_seq"))
+            else:
+                last_anchor_seq = aseq
+            if self.key_id and anc.get("key_id") != self.key_id:
+                errors.append(f"anchor seq={aseq}: key_id mismatch")
+            anc_last_seq = anc.get("last_seq")
+            if not isinstance(anc_last_seq, int) or anc_last_seq <= prev_last_seq:
+                errors.append(f"anchor seq={aseq}: last_seq not strictly increasing")
+            else:
+                prev_last_seq = anc_last_seq
+            head_at = recomputed.get(anc_last_seq)
             if head_at is None:
-                errors.append(f"anchor seq={anc.get('anchor_seq')}: last_seq {anc.get('last_seq')} beyond chain (rollback?)")
+                errors.append(f"anchor seq={aseq}: last_seq {anc_last_seq} beyond chain (rollback?)")
             elif head_at != anc.get("chain_head"):
-                errors.append(f"anchor seq={anc.get('anchor_seq')}: chain_head mismatch (tampering or rollback)")
+                errors.append(f"anchor seq={aseq}: chain_head mismatch (tampering or rollback)")
         last_seq = max(recomputed) if recomputed else 0
         return {
             "valid": not errors,
@@ -239,8 +258,10 @@ class ChainStore:
     def export(self, machine_id=None, frm=None, to=None, fmt="json"):
         frm_dt = es.parse_timestamp(frm) if frm else None
         to_dt = es.parse_timestamp(to) if to else None
+        with self._lock:
+            snapshot = list(self.records)
         rows = []
-        for rec in self.records:
+        for rec in snapshot:
             if not isinstance(rec, dict) or "_parse_error" in rec:
                 continue
             if machine_id and rec.get("machine_id") != machine_id:
@@ -296,12 +317,17 @@ class ChainStore:
         return json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"), "application/json"
 
     # ------------------------------------------------------------------ stats
+    def anchors_snapshot(self) -> list:
+        with self._lock:
+            return list(self.anchors)
+
     def stats(self) -> dict:
-        return {
-            "records": len(self.records),
-            "anchors": len(self.anchors),
-            "chain_head": self.records[-1]["record_hash"] if self.records else None,
-            "last_seq": self.records[-1]["seq"] if self.records else 0,
-            "last_anchor": self.anchors[-1] if self.anchors else None,
-            "key_id": self.key_id,
-        }
+        with self._lock:
+            return {
+                "records": len(self.records),
+                "anchors": len(self.anchors),
+                "chain_head": self.records[-1]["record_hash"] if self.records else None,
+                "last_seq": self.records[-1]["seq"] if self.records else 0,
+                "last_anchor": self.anchors[-1] if self.anchors else None,
+                "key_id": self.key_id,
+            }

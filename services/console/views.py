@@ -39,6 +39,8 @@ button, .btn { background:var(--accent); color:#06121f; border:none; border-radi
 button.secondary, .btn.secondary { background:var(--border); color:var(--text); }
 button.danger { background:var(--err); color:#fff; }
 .btn.small, button.small { padding:4px 9px; font-size:12px; }
+button.link-btn { background:none; color:var(--accent); padding:0; font-size:13px; font-weight:400; }
+button.link-btn:hover { text-decoration:underline; }
 .msg { padding:10px 14px; border-radius:6px; margin:0 0 14px; font-size:14px; }
 .msg.ok { background:#12261a; border:1px solid var(--ok); }
 .msg.err { background:#2a1214; border:1px solid var(--err); }
@@ -70,18 +72,24 @@ def esc(v):
     return html.escape(str(v if v is not None else ""))
 
 
-def layout(title, body, user=None, active="/", message=None):
+def layout(title, body, user=None, active="/", message=None, csrf_token="", host=None):
     nav_html = ""
     if user:
         role = user["r"]
         items = [f'<a href="{href}"{" class=\"active\"" if href == active else ""}>{esc(label)}</a>'
                  for href, label, roles in NAV if role in roles]
-        items += [f'<a href="{href}" target="_blank" rel="noopener">{esc(label)} &#8599;</a>'
-                  for href, label, roles in EXTERNAL_LINKS if role in roles]
+        host_only = (host or "localhost").split(":")[0]
+        for href, label, roles in EXTERNAL_LINKS:
+            if role not in roles:
+                continue
+            resolved = f"https://{host_only}{href}/" if href.startswith(":") else href
+            items.append(f'<a href="{esc(resolved)}" target="_blank" rel="noopener">{esc(label)} &#8599;</a>')
         nav_html = f'<nav>{"".join(items)}</nav>'
         user_html = (f'<span class="user">{esc(user["u"])} '
                      f'(<span class="muted">{esc(role)}</span>) &nbsp; '
-                     f'<a href="/logout">log out</a></span>')
+                     f'<form class="inline" method="post" action="/logout">'
+                     f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
+                     f'<button type="submit" class="link-btn">log out</button></form></span>')
     else:
         user_html = ""
     msg_html = ""

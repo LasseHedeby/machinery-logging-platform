@@ -45,7 +45,7 @@ groups:
         datasource:
           type: prometheus
           uid: prometheus
-        expr: up == 0
+        expr: up
         instant: true
         range: false
         intervalMs: 15000
@@ -71,9 +71,9 @@ groups:
             type: last
             params: []
           evaluator:
-            type: gt
+            type: lt
             params:
-            - 0
+            - 1
   - uid: mlp-disk-high
     title: Host disk usage above 85 percent
     condition: C
@@ -145,7 +145,7 @@ groups:
         datasource:
           type: prometheus
           uid: prometheus
-        expr: abs(node_timex_offset_seconds) > 1
+        expr: abs(node_timex_offset_seconds)
         instant: true
         range: false
         intervalMs: 15000
@@ -173,12 +173,12 @@ groups:
           evaluator:
             type: gt
             params:
-            - 0
+            - 1
   - uid: mlp-chain-invalid
     title: Audit chain verification FAILED
     condition: C
     for: 2m
-    noDataState: NoData
+    noDataState: Alerting
     execErrorState: Error
     labels:
       severity: critical
@@ -195,7 +195,7 @@ groups:
         datasource:
           type: prometheus
           uid: prometheus
-        expr: audit_chain_valid == 0
+        expr: audit_chain_valid
         instant: true
         range: false
         intervalMs: 15000
@@ -221,9 +221,9 @@ groups:
             type: last
             params: []
           evaluator:
-            type: gt
+            type: lt
             params:
-            - 0
+            - 1
   - uid: mlp-chain-post-failures
     title: Event router cannot reach the audit chain
     condition: C
@@ -245,7 +245,7 @@ groups:
         datasource:
           type: prometheus
           uid: prometheus
-        expr: increase(mlp_chain_post_failures_total[10m]) > 0
+        expr: increase(mlp_chain_post_failures_total[10m])
         instant: true
         range: false
         intervalMs: 15000
@@ -295,7 +295,7 @@ groups:
         datasource:
           type: prometheus
           uid: prometheus
-        expr: increase(mlp_unclassified_total[10m]) > 0
+        expr: increase(mlp_unclassified_total[10m])
         instant: true
         range: false
         intervalMs: 15000
